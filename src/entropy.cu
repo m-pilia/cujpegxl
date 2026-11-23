@@ -831,11 +831,11 @@ __global__ void __launch_bounds__(ORDER_THREADS)
 // Symbol and context of a block/channel's non-zero-count token, its first token.
 // `nzeros` is the exact non-zero count of order[covered..size), precomputed by
 // quantize_residual so the count-scan is not repeated in every pass.
-__device__ void ac_count_token(int side, int c, std::uint32_t predicted, std::uint32_t nzeros,
+__device__ void ac_count_token(int block_ctx, std::uint32_t predicted, std::uint32_t nzeros,
                                std::uint32_t& symbol, std::uint32_t& nbits, std::uint32_t& bits,
                                std::uint32_t& context) {
     hybrid_encode(nzeros, symbol, nbits, bits);
-    context = ac_nonzero_context(predicted, ac_block_context(c, ac_strategy_order(side)));
+    context = ac_nonzero_context(predicted, block_ctx);
 }
 
 // Warp-cooperative coefficient tokens of one block/channel (the tokens after the
@@ -847,19 +847,19 @@ __device__ void ac_count_token(int side, int c, std::uint32_t predicted, std::ui
 // (so `emit` may use warp collectives); `active` marks the lanes holding a token,
 // in scan order by lane. The next chunk's coefficients are loaded before the
 // current chunk is emitted, so their latency overlaps the emit. `block_coeffs`
-// is the block/channel's first slot in the coefficient buffer.
+// is the block/channel's first slot in the coefficient buffer, `block_ctx` its
+// ac_block_context.
 template <typename Emit>
 __device__ void warp_for_each_coeff_token(const std::int16_t* block_coeffs,
                                           const std::uint16_t* orders, int side, std::uint32_t bw,
-                                          int c, std::uint32_t nzeros, unsigned int lane,
-                                          Emit emit) {
+                                          int c, int block_ctx, std::uint32_t nzeros,
+                                          unsigned int lane, Emit emit) {
     const int cx{side / 8};
     const std::uint32_t covered{static_cast<std::uint32_t>(cx * cx)};
     const std::uint32_t size{static_cast<std::uint32_t>(side * side)};
     const std::uint32_t l2{side == 16 ? 2u : (side == 32 ? 4u : 0u)};
     const std::uint16_t* const order{orders + coeff_order_offset(side, c)};
-    const std::uint32_t histo_off{
-        ac_zero_density_offset(ac_block_context(c, ac_strategy_order(side)))};
+    const std::uint32_t histo_off{ac_zero_density_offset(block_ctx)};
     const unsigned int lanes_below{(1u << lane) - 1u};
     const auto load = [&](std::uint32_t k) -> std::int32_t {
         return k < size ? block_coeffs[covered_slot_offset(side, bw, __ldg(&order[k]))] : 0;
@@ -1006,6 +1006,7 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
         const int side{idx < total ? (acs == nullptr ? 8 : acs[block]) : ACS_COVERED};
         const int c{CHANNEL_ORDER[idx % 3]};
         std::uint32_t nzeros{0};
+        int block_ctx{0};
         std::uint32_t tokens{0};
         std::uint32_t raw_bits{0};
         if (side != ACS_COVERED) {
@@ -1013,8 +1014,9 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             const std::uint32_t by{block / bw32};
             nzeros =
                 static_cast<std::uint32_t>(nz_exact[static_cast<std::size_t>(c) * nblocks + block]);
+            block_ctx = ac_block_context(c, ac_strategy_order(side));
             std::uint32_t symbol{}, nbits{}, bits{}, context{};
-            ac_count_token(side, c, ac_predicted_nzeros_dev(nz_grid, c, nblocks, bw, bx, by),
+            ac_count_token(block_ctx, ac_predicted_nzeros_dev(nz_grid, c, nblocks, bw, bx, by),
                            nzeros, symbol, nbits, bits, context);
             count(true, symbol, nbits, bits, context);
             token_records[(static_cast<std::size_t>(c) * nblocks + block) * COEFFS_PER_BLOCK +
@@ -1029,6 +1031,7 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             const std::uint32_t item_block{__shfl_sync(~0u, block, src)};
             const int item_side{__shfl_sync(~0u, side, src)};
             const int item_c{__shfl_sync(~0u, c, src)};
+            const int item_block_ctx{__shfl_sync(~0u, block_ctx, src)};
             const std::uint32_t item_nzeros{__shfl_sync(~0u, nzeros, src)};
             const std::size_t item_slot{(static_cast<std::size_t>(item_c) * nblocks + item_block) *
                                         COEFFS_PER_BLOCK};
@@ -1039,7 +1042,7 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             std::uint32_t item_tokens{0};
             std::uint32_t item_raw_bits{0};
             warp_for_each_coeff_token(
-                ac + item_slot, orders, item_side, bw32, item_c, item_nzeros, lane,
+                ac + item_slot, orders, item_side, bw32, item_c, item_block_ctx, item_nzeros, lane,
                 [&](bool active, std::uint32_t symbol, std::uint32_t nbits, std::uint32_t bits,
                     std::uint32_t context) {
                     count(active, symbol, nbits, bits, context);
