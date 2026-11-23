@@ -845,10 +845,12 @@ __device__ void ac_count_token(int block_ctx, std::uint32_t predicted, std::uint
 // so they come from a ballot of the chunk's non-zero flags instead of a serial
 // walk. Every lane calls emit(active, symbol, nbits, bits, context) in lockstep
 // (so `emit` may use warp collectives); `active` marks the lanes holding a token,
-// in scan order by lane. The next chunk's coefficients are loaded before the
-// current chunk is emitted, so their latency overlaps the emit. `block_coeffs`
-// is the block/channel's first slot in the coefficient buffer, `block_ctx` its
-// ac_block_context.
+// in scan order by lane. Each chunk's coefficients are loaded two chunks ahead,
+// so their latency overlaps the emits in between. The loop takes two chunks per
+// iteration, each with its own coefficient variable reloaded in place: a
+// variable rotated from one chunk to the next would wait for its load at the
+// move. `block_coeffs` is the block/channel's first slot in the coefficient
+// buffer, `block_ctx` its ac_block_context.
 template <typename Emit>
 __device__ void warp_for_each_coeff_token(const std::int16_t* block_coeffs,
                                           const std::uint16_t* orders, int side, std::uint32_t bw,
@@ -866,8 +868,7 @@ __device__ void warp_for_each_coeff_token(const std::int16_t* block_coeffs,
     };
     std::uint32_t remaining_before{nzeros};
     std::uint32_t prev_before{nzeros > size / 16 ? 0u : 1u};
-    std::int32_t v{load(covered + lane)};
-    for (std::uint32_t k0{covered}; k0 < size && remaining_before > 0; k0 += 32) {
+    const auto chunk = [&](std::uint32_t k0, std::int32_t& v) {
         const std::uint32_t k{k0 + lane};
         const bool in_block{k < size};
         const unsigned int nz_mask{__ballot_sync(~0u, v != 0)};
@@ -877,14 +878,23 @@ __device__ void warp_for_each_coeff_token(const std::int16_t* block_coeffs,
         const bool active{in_block && remaining > 0};
         remaining_before -= static_cast<std::uint32_t>(__popc(nz_mask));
         prev_before = nz_mask >> 31;
-        const std::int32_t v_next{remaining_before > 0 ? load(k + 32) : 0};
+        const std::uint32_t token{pack_signed(v)};
+        v = remaining_before > 0 ? load(k + 64) : 0;
         std::uint32_t symbol{0}, nbits{0}, bits{0}, ctx{0};
         if (active) {
             ctx = histo_off + ac_zero_density_context(remaining, k, covered, l2, prev);
-            hybrid_encode(pack_signed(v), symbol, nbits, bits);
+            hybrid_encode(token, symbol, nbits, bits);
         }
         emit(active, symbol, nbits, bits, ctx);
-        v = v_next;
+    };
+    std::int32_t v_even{load(covered + lane)};
+    std::int32_t v_odd{load(covered + 32 + lane)};
+    for (std::uint32_t k0{covered}; k0 < size && remaining_before > 0; k0 += 64) {
+        chunk(k0, v_even);
+        if (k0 + 32 >= size || remaining_before == 0) {
+            break;
+        }
+        chunk(k0 + 32, v_odd);
     }
 }
 
