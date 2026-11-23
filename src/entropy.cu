@@ -123,18 +123,23 @@ __device__ GroupExtent group_extent(std::size_t g, std::size_t bw, std::size_t b
     return e;
 }
 
-// Group-local (AC group = 32 blocks) neighbor-predicted non-zero count for block
-// (bx, by) of physical channel `c`, read from the normalized non-zero grid
-// (3 * nblocks int32, covered positions filled).
-__device__ std::uint32_t ac_predicted_nzeros_dev(const std::int32_t* nz_grid, int c,
-                                                 std::size_t nblocks, std::size_t bw,
-                                                 std::size_t bx, std::size_t by) {
-    const bool has_left{(bx % AC_GROUP_BLOCKS) > 0};
-    const bool has_top{(by % AC_GROUP_BLOCKS) > 0};
-    const std::size_t base{static_cast<std::size_t>(c) * nblocks};
-    const std::int32_t topv{has_top ? nz_grid[base + (by - 1) * bw + bx] : 0};
-    const std::int32_t leftv{has_left ? nz_grid[base + by * bw + (bx - 1)] : 0};
-    return ac_predict_nonzeros(has_left, has_top, topv, leftv);
+// The group-local (AC group = 32 blocks) top and left neighbors of block (bx, by)
+// of physical channel `c` in the normalized non-zero grid (3 * nblocks int32,
+// covered positions filled), -1 where the neighbor is outside the group.
+struct NzNeighbors {
+    std::int32_t top;
+    std::int32_t left;
+};
+
+__device__ NzNeighbors load_nz_neighbors(const std::int32_t* nz_grid, int c, std::uint32_t nblocks,
+                                         std::uint32_t bw, std::uint32_t bx, std::uint32_t by) {
+    const std::int32_t* const plane{nz_grid + static_cast<std::uint32_t>(c) * nblocks};
+    return {.top = (by % AC_GROUP_BLOCKS) > 0 ? plane[(by - 1) * bw + bx] : -1,
+            .left = (bx % AC_GROUP_BLOCKS) > 0 ? plane[by * bw + (bx - 1)] : -1};
+}
+
+__device__ std::uint32_t ac_predicted_nzeros_dev(NzNeighbors n) {
+    return ac_predict_nonzeros(n.left >= 0, n.top >= 0, n.top, n.left);
 }
 
 // The first-block lists are compacted one block row at a time: a thread block
@@ -1002,38 +1007,60 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             }
         }
     };
-    for (;;) {
+    const auto nblocks32{static_cast<std::uint32_t>(nblocks)};
+    const auto claim_chunk = [&]() -> std::uint32_t {
         unsigned int claimed{0};
         if (lane == 0) {
             claimed = atomicAdd(chunk_counter, 1u);
         }
-        const std::uint32_t base{__shfl_sync(~0u, claimed, 0) * 32};
-        if (base >= total) {
-            break;
+        return __shfl_sync(~0u, claimed, 0) * 32;
+    };
+    // A lane's item inputs, loaded unconditionally so that no load waits for the
+    // side; nzeros and neighbors are not used for covered items.
+    struct ItemInputs {
+        int side;
+        std::int32_t nzeros;
+        NzNeighbors neighbors;
+    };
+    const auto load_item_inputs = [&](std::uint32_t idx) {
+        ItemInputs in{.side = ACS_COVERED, .nzeros = 0, .neighbors = {-1, -1}};
+        if (idx < total) {
+            const std::uint32_t block{idx / 3};
+            const int c{CHANNEL_ORDER[idx % 3]};
+            in.side = acs == nullptr ? 8 : acs[block];
+            in.nzeros = nz_exact[static_cast<std::uint32_t>(c) * nblocks32 + block];
+            in.neighbors =
+                load_nz_neighbors(nz_grid, c, nblocks32, bw32, block % bw32, block / bw32);
         }
+        return in;
+    };
+    // The next chunk is claimed and its inputs are loaded before the current
+    // chunk's items are walked, so that their latency overlaps the walk.
+    std::uint32_t base{claim_chunk()};
+    ItemInputs inputs{load_item_inputs(base + lane)};
+    while (base < total) {
+        const std::uint32_t next_base{claim_chunk()};
         const std::uint32_t idx{base + lane};
         const std::uint32_t block{idx / 3};
-        const int side{idx < total ? (acs == nullptr ? 8 : acs[block]) : ACS_COVERED};
+        const int side{inputs.side};
         const int c{CHANNEL_ORDER[idx % 3]};
         std::uint32_t nzeros{0};
         int block_ctx{0};
         std::uint32_t tokens{0};
         std::uint32_t raw_bits{0};
         if (side != ACS_COVERED) {
-            const std::uint32_t bx{block % bw32};
-            const std::uint32_t by{block / bw32};
-            nzeros =
-                static_cast<std::uint32_t>(nz_exact[static_cast<std::size_t>(c) * nblocks + block]);
+            nzeros = static_cast<std::uint32_t>(inputs.nzeros);
             block_ctx = ac_block_context(c, ac_strategy_order(side));
             std::uint32_t symbol{}, nbits{}, bits{}, context{};
-            ac_count_token(block_ctx, ac_predicted_nzeros_dev(nz_grid, c, nblocks, bw, bx, by),
-                           nzeros, symbol, nbits, bits, context);
+            ac_count_token(block_ctx, ac_predicted_nzeros_dev(inputs.neighbors), nzeros, symbol,
+                           nbits, bits, context);
             count(true, symbol, nbits, bits, context);
             token_records[(static_cast<std::size_t>(c) * nblocks + block) * COEFFS_PER_BLOCK +
                           record_slot(side, bw32, 0)] = token_record(context, symbol, bits);
             tokens = 1;
             raw_bits = nbits;
         }
+        const ItemInputs next_inputs{load_item_inputs(next_base + lane)};
         unsigned int pending{__ballot_sync(~0u, side != ACS_COVERED && nzeros != 0)};
         while (pending != 0) {
             const int src{__ffs(pending) - 1};
@@ -1077,6 +1104,8 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
         if (idx < total) {
             item_sizes[idx] = pack_sizes(tokens, raw_bits);
         }
+        base = next_base;
+        inputs = next_inputs;
     }
     __syncthreads();
     for (std::uint32_t i{threadIdx.x}; i < PRIVATE_BINS; i += blockDim.x) {
