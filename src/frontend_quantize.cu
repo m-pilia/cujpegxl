@@ -120,7 +120,7 @@ __host__ __device__ constexpr std::uint32_t llf_dc_term_entry(std::uint32_t m, s
 // The FP64 weights of dc_from_llf_at combined into one FP32 weight per corner
 // coefficient, w[fx * m + fy] = m * x[fx] * y[fy] * scale[fx] * scale[fy], so
 // that a DC is m*m FP32 multiply-adds.
-struct LlfDcTerms {
+struct alignas(sizeof(float4)) LlfDcTerms {
     float w[16];
 };
 
@@ -264,13 +264,22 @@ __device__ inline std::uint64_t llf_slot_mask(std::uint32_t side, std::uint32_t 
 // block 1 is the owner's right neighbour, the next position of the tile, so the
 // raw index is the slot relative to the owner.
 template <std::uint32_t M>
-__device__ inline float dc_from_tile_llf(const __half* llf, const LlfDcTerms& w) {
+__device__ inline float dc_from_tile_llf(const __half* llf, const LlfDcTerms& terms) {
+    float w[M * M];
+#pragma unroll
+    for (std::uint32_t i{0}; i < M * M; i += 4) {
+        const float4 v{__ldg(reinterpret_cast<const float4*>(&terms.w[i]))};
+        w[i] = v.x;
+        w[i + 1] = v.y;
+        w[i + 2] = v.z;
+        w[i + 3] = v.w;
+    }
     float value{0.0f};
 #pragma unroll
     for (std::uint32_t fx{0}; fx < M; ++fx) {
 #pragma unroll
         for (std::uint32_t fy{0}; fy < M; ++fy) {
-            value += w.w[fx * M + fy] * __half2float(llf[fx * 8 * M + fy]);
+            value += w[fx * M + fy] * __half2float(llf[fx * 8 * M + fy]);
         }
     }
     return value;
