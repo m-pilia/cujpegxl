@@ -258,6 +258,24 @@ __device__ inline std::uint64_t llf_slot_mask(std::uint32_t side, std::uint32_t 
     return 1;
 }
 
+// The DC of a covered block of a DCT16 (M = 2) or DCT32 (M = 4) from the LLF
+// corner of its owner, whose staged slots start at `llf`. Corner coefficient
+// (fx, fy) has raw index fx*8M+fy, below 2*BLOCK_SLOTS: a DCT32's covered
+// block 1 is the owner's right neighbour, the next position of the tile, so the
+// raw index is the slot relative to the owner.
+template <std::uint32_t M>
+__device__ inline float dc_from_tile_llf(const __half* llf, const LlfDcTerms& w) {
+    float value{0.0f};
+#pragma unroll
+    for (std::uint32_t fx{0}; fx < M; ++fx) {
+#pragma unroll
+        for (std::uint32_t fy{0}; fy < M; ++fy) {
+            value += w.w[fx * M + fy] * __half2float(llf[fx * 8 * M + fy]);
+        }
+    }
+    return value;
+}
+
 // The transform owning a tile position, in tile-local position indices.
 struct TilePosition {
     std::uint8_t owner;
@@ -410,14 +428,8 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
             const std::uint32_t oly{dc_pos.owner / TILE_SIDE};
             const LlfDcTerms& w{
                 dc_terms[llf_dc_term_entry(m, p % TILE_SIDE - olx, p / TILE_SIDE - oly)]};
-            value = 0.0f;
-            for (std::uint32_t fx{0}; fx < m; ++fx) {
-                for (std::uint32_t fy{0}; fy < m; ++fy) {
-                    const std::size_t at{covered_plane_slot(dc_pos.side, olx, oly, TILE_SIDE,
-                                                            fx * dc_pos.side + fy)};
-                    value += w.w[fx * m + fy] * __half2float(tile_coeffs[c][at]);
-                }
-            }
+            const __half* llf{&tile_coeffs[c][dc_pos.owner * BLOCK_SLOTS]};
+            value = m == 2 ? dc_from_tile_llf<2>(llf, w) : dc_from_tile_llf<4>(llf, w);
         }
 
         const float dcq{DC_INV_QUANT[c] * dc_scale};
