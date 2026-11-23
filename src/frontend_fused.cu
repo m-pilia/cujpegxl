@@ -40,8 +40,11 @@ constexpr int TILE_STRIDE = TILE_PX + 1;
 constexpr int TILE_FLOATS = TILE_PX * TILE_STRIDE;
 constexpr int PAD_SAMPLES = PAD * PAD;
 constexpr int FRONTEND_THREADS = 256;
-// The pre-erosion takes one cell row per warp and one tile column per lane.
+// The load and the pre-erosion take one tile column per lane; the pre-erosion
+// one cell row per warp.
 static_assert(FRONTEND_THREADS == 32 * CELLS && TILE_PX == 32);
+constexpr int HALO_COLUMN_SAMPLES = 2 * HALO * PAD;
+static_assert(HALO_COLUMN_SAMPLES <= FRONTEND_THREADS);
 // The erosion takes four lanes per cell.
 static_assert(FRONTEND_THREADS == 4 * CELLS * CELLS);
 // The raw X and B planes stay resident from the load to the X/B gaborish at
@@ -928,9 +931,13 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     const int tile_bw{static_cast<int>(min(bw - tbx0, std::size_t{TB}))};
     const int tile_bh{static_cast<int>(min(bh - tby0, std::size_t{TB}))};
     const int tid{static_cast<int>(threadIdx.x)};
+    const int lane{tid % 32};
+    const int warp{tid / 32};
 
-    // Load the padded tile and compute XYB into shared memory. The fixed trip
-    // count lets the loop unroll fully. The pixels outside the image take the
+    // Load the padded tile and compute XYB into shared memory. Lane x of warp w
+    // converts tile column x of padded rows w, w + 8, ..., and thread
+    // t < HALO_COLUMN_SAMPLES halo column t % (2 * HALO) (the left ones first)
+    // of padded row t / (2 * HALO). The pixels outside the image take the
     // nearest edge pixel's samples: the luma texture's clamp addressing selects
     // it, and the chroma coordinates of the pixels before the image filter the
     // same clamped texels as the first pixel's, while those past it are clamped
@@ -939,18 +946,7 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     const int gy0{static_cast<int>(tby0) * 8 - HALO};
     const float chroma_x_max{fmaf(static_cast<float>(width - 1), 0.5f, 0.25f)};
     const float chroma_y_max{fmaf(static_cast<float>(height - 1), 0.5f, 0.25f)};
-    // The pixel coordinates of sample i, advanced with i by whole rows and
-    // columns: the column wraps at most once per step, as the step's column
-    // part is below PAD. Integral floats this small add exactly.
-    float gx{static_cast<float>(gx0 + tid % PAD)};
-    float gy{static_cast<float>(gy0 + tid / PAD)};
-    const float gx_end{static_cast<float>(gx0 + PAD)};
-#pragma unroll
-    for (int k{0}; k < (PAD_SAMPLES + FRONTEND_THREADS - 1) / FRONTEND_THREADS; ++k) {
-        const int i{tid + k * FRONTEND_THREADS};
-        if (i >= PAD_SAMPLES) {
-            break;
-        }
+    const auto load_sample = [&](int i, float gx, float gy) {
         // Point sampling at an integral coordinate reads that texel.
         const float yv{tex2D<float>(luma_tex, gx, gy)};
         // The pixel centre in chroma texels, (g + 0.5) / 2 in one rounding.
@@ -967,12 +963,27 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
             raw_x[i] = xo;
             raw_b[i] = bo;
         }
-        gx += FRONTEND_THREADS % PAD;
-        gy += FRONTEND_THREADS / PAD;
-        if (gx >= gx_end) {
-            gx -= PAD;
-            gy += 1.0f;
-        }
+    };
+    if (tid < HALO_COLUMN_SAMPLES) {
+        const int c{tid % (2 * HALO)};
+        const int x{c < HALO ? c : TILE_PX + c};
+        const int y{tid / (2 * HALO)};
+        load_sample(y * PAD + x, static_cast<float>(gx0 + x), static_cast<float>(gy0 + y));
+    }
+    // The steps over the rows that every warp converts carry no bounds check, so
+    // that the compiler issues their texture fetches ahead of the conversions.
+    // Integral floats this small add exactly.
+    constexpr int ROWS_PER_STEP{FRONTEND_THREADS / 32};
+    constexpr int FULL_STEPS{PAD / ROWS_PER_STEP};
+    const float gx{static_cast<float>(gx0 + HALO + lane)};
+    float gy{static_cast<float>(gy0 + warp)};
+#pragma unroll
+    for (int k{0}; k < FULL_STEPS; ++k) {
+        load_sample((warp + k * ROWS_PER_STEP) * PAD + HALO + lane, gx, gy);
+        gy += ROWS_PER_STEP;
+    }
+    if (warp < PAD - FULL_STEPS * ROWS_PER_STEP) {
+        load_sample((warp + FULL_STEPS * ROWS_PER_STEP) * PAD + HALO + lane, gx, gy);
     }
     __syncthreads();
 
@@ -980,8 +991,6 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     // Warp w takes cell row w, and lane x sums the four terms of tile column x
     // (in pairs of rows with HALF2_FRONTEND); the four lanes of a cell then combine
     // their column sums.
-    const int lane{tid % 32};
-    const int warp{tid / 32};
     {
         const int lx{lane + HALO};
         float sum{0.0f};
