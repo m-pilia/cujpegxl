@@ -219,6 +219,15 @@ __device__ inline TileFetch fetch_tile(const __half* __restrict__ coeffs,
     TileFetch f{};
     const std::uint32_t cols{min(TILE_SIDE, bw - tile_bx)};
     const std::uint32_t rows{min(TILE_SIDE, bh - tile_by)};
+    // The signals first: the position setup consumes them while the
+    // coefficients are still in flight.
+    const std::uint32_t lx{threadIdx.x % TILE_SIDE};
+    const std::uint32_t ly{threadIdx.x / TILE_SIDE};
+    if (threadIdx.x < TILE_POSITIONS && lx < cols && ly < rows) {
+        const std::uint32_t blk{(tile_by + ly) * bw + tile_bx + lx};
+        f.acs = acs[blk];
+        f.quant_field = quant_field[blk];
+    }
 #pragma unroll
     for (std::uint32_t i{0}; i < FETCH_VECTORS; ++i) {
         const std::uint32_t v{i * QUANT_THREADS + threadIdx.x};
@@ -231,31 +240,22 @@ __device__ inline TileFetch fetch_tile(const __half* __restrict__ coeffs,
             f.coeffs[i] = *reinterpret_cast<const uint4*>(&coeffs[src]);
         }
     }
-    const std::uint32_t lx{threadIdx.x % TILE_SIDE};
-    const std::uint32_t ly{threadIdx.x / TILE_SIDE};
-    if (threadIdx.x < TILE_POSITIONS && lx < cols && ly < rows) {
-        const std::uint32_t blk{(tile_by + ly) * bw + tile_bx + lx};
-        f.acs = acs[blk];
-        f.quant_field = quant_field[blk];
-    }
     return f;
 }
 
 // Slots of covered block `covered_ordinal` of a transform of side `side` that
 // lie in its low-frequency corner (raw index fx*N+fy with fx, fy < N/8),
-// carried as DC and excluded from AC.
+// carried as DC and excluded from AC. Corner row fx starts at raw fx*N, so a
+// DCT16's two rows lie at slots 0 and 16 of covered block 0, and a DCT32's
+// four rows at slots 0 and 32 of covered blocks 0 and 1.
 __device__ inline std::uint64_t llf_slot_mask(std::uint32_t side, std::uint32_t covered_ordinal) {
-    const std::uint32_t m{side / 8};
-    std::uint64_t mask{0};
-    for (std::uint32_t fx{0}; fx < m; ++fx) {
-        for (std::uint32_t fy{0}; fy < m; ++fy) {
-            const std::uint32_t raw{fx * side + fy};
-            if (raw / BLOCK_SLOTS == covered_ordinal) {
-                mask |= std::uint64_t{1} << (raw % BLOCK_SLOTS);
-            }
-        }
+    if (side == 32) {
+        return covered_ordinal < 2 ? 0x0000000f0000000full : 0;
     }
-    return mask;
+    if (side == 16) {
+        return covered_ordinal == 0 ? 0x0000000000030003ull : 0;
+    }
+    return 1;
 }
 
 // The transform owning a tile position, in tile-local position indices.
@@ -325,15 +325,8 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
     const std::uint32_t cols{min(TILE_SIDE, bw - tile_bx)};
     const std::uint32_t rows{min(TILE_SIDE, bh - tile_by)};
 
-    // Indexed as a uint4 array: through __half element addresses, clang splits
-    // each vector into two repacked 8-byte stores.
-#pragma unroll
-    for (std::uint32_t i{0}; i < FETCH_VECTORS; ++i) {
-        reinterpret_cast<uint4*>(&tile_coeffs[0][0])[i * QUANT_THREADS + tid] = fetched.coeffs[i];
-    }
-    if (tid < PACKED_ORDER_STATS_VECTORS) {
-        reinterpret_cast<uint4*>(tile_order_stats)[tid] = make_uint4(0, 0, 0, 0);
-    }
+    // Before the staging stores, which wait for the coefficient fetch, so that
+    // warps 0-1's setup does not delay the first barrier.
     TilePosition pos{};
     if (tid < TILE_POSITIONS) {
         const std::uint32_t lx{tid % TILE_SIDE};
@@ -359,6 +352,15 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
         for (std::uint32_t c{0}; c < 3; ++c) {
             tile_nz[c][tid] = 0;
         }
+    }
+    // Indexed as a uint4 array: through __half element addresses, clang splits
+    // each vector into two repacked 8-byte stores.
+#pragma unroll
+    for (std::uint32_t i{0}; i < FETCH_VECTORS; ++i) {
+        reinterpret_cast<uint4*>(&tile_coeffs[0][0])[i * QUANT_THREADS + tid] = fetched.coeffs[i];
+    }
+    if (tid < PACKED_ORDER_STATS_VECTORS) {
+        reinterpret_cast<uint4*>(tile_order_stats)[tid] = make_uint4(0, 0, 0, 0);
     }
     __syncthreads();
 
