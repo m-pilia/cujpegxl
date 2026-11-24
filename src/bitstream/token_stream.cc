@@ -17,8 +17,9 @@ namespace {
 constexpr std::size_t NO_STREAM{SIZE_MAX};
 
 // Streams coded in lockstep by one caller: enough independent state chains to
-// hide the latency of one rANS step (measured best at 2-3 on Zen+).
-constexpr std::size_t LANES{2};
+// hide the latency of one rANS step. Set per platform in BUILD.bazel (measured
+// best at 2 on Zen+, 3 on the Orin's Cortex-A78AE).
+constexpr std::size_t LANES{CODER_LANES};
 
 // 64-bit reciprocal precision of libjxl's PutSymbol (state bits + table bits).
 constexpr std::uint32_t RECIPROCAL_PRECISION{32 + ANS_LOG_TAB_SIZE};
