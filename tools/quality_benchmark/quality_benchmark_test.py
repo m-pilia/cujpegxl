@@ -268,5 +268,42 @@ class FileCujpegxlTest(unittest.TestCase):
         self.assertIn("a_2160p_d=1.0.jxl", str(ctx.exception))
 
 
+class BenchImagesTest(unittest.TestCase):
+    def test_matches_in_process_scoring_in_frame_order(self):
+        from PIL import Image
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        tmp = pathlib.Path(tmp_dir.name)
+        rung = cp.rung_by_name("720p")
+        cfg = qb.BenchConfig(distances=(1.0, 4.0), qualities=(80,))
+
+        # Three frames with one worker exceed the in-flight bound of two images.
+        frames = [tmp / f"frame{i}.png" for i in range(3)]
+        cached: dict[tuple[str, str, str, str], qb.Row] = {}
+        expected: list[qb.Row] = []
+        for index, frame in enumerate(frames):
+            rgb = np.roll(_gradient(cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT), 97 * index, axis=1)
+            Image.fromarray(rgb).save(frame)
+            nv12 = cp.rgb_to_nv12(cp.box_downscale(rgb, rung.factor))
+            reference = cp.nv12_to_rgb(nv12, rung.width, rung.height)
+            for distance in cfg.distances:
+                jxl = pylibjxl.encode(reference, distance)
+                (tmp / f"{frame.stem}_{rung.name}_d={distance}.jxl").write_bytes(jxl)
+                expected.append(qb._row(frame.name, rung.name, "cujpegxl", f"d={distance}",
+                                        len(jxl), rung.width, rung.height, reference,
+                                        pylibjxl.decode(jxl)))
+            for codec, param in [("libjxl", "d=1.0"), ("libjxl", "d=4.0"), ("nvjpeg", "q=80")]:
+                row = qb.Row(**_row_dict(frame.name, codec, param, rung.name))
+                cached[(rung.name, frame.name, codec, param)] = row
+                expected.append(row)
+
+        cujpegxl = qb.file_cujpegxl(tmp, frames, rung, cfg.distances)
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(
+                    qb.bench_images(frames, rung, cfg, cujpegxl, cached, jobs), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

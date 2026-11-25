@@ -23,13 +23,20 @@ it is consistent across codecs and independent of PNG's lossless compression.
 With --jxl-dir the cujpegxl files are read from a directory of files encoded
 elsewhere (e.g. on another device), named as in tools/corpus/jxl_dir, instead of
 being encoded here.
+
+Encoding runs in the main process; decoding and scoring, which dominate the
+runtime, run in --jobs worker processes.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
+import concurrent.futures
 import io
 import json
+import multiprocessing
+import os
 import pathlib
 import sys
 from dataclasses import dataclass, field
@@ -160,46 +167,101 @@ def ensure_shape(rgb: np.ndarray, width: int, height: int, name: str) -> None:
         )
 
 
-def bench_image(
+@dataclass
+class Encoded:
+    codec: str
+    param: str
+    data: bytes
+
+
+@dataclass
+class ImageJob:
+    image: str
+    resolution: str
+    width: int
+    height: int
+    reference: np.ndarray
+    encoded: list[Encoded]
+
+
+def encode_image(
     source: pathlib.Path,
     rung: cp.Rung,
     cfg: BenchConfig,
     cujpegxl: CujpegxlFn,
-    cached: dict[tuple[str, str, str, str], Row] | None = None,
-) -> list[Row]:
-    name = source.name
+    encode_references: bool,
+) -> ImageJob:
+    """Encode one frame with cujpegxl and, if `encode_references`, with libjxl and nvJPEG."""
     rgb = cp.load_rgb(source)
-    ensure_shape(rgb, cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT, name)
+    ensure_shape(rgb, cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT, source.name)
     width = rung.width
     height = rung.height
     nv12 = cp.rgb_to_nv12(cp.box_downscale(rgb, rung.factor))
     nv12_arr = np.frombuffer(nv12, dtype=np.uint8)
     reference = cp.nv12_to_rgb(nv12, width, height)
 
+    encoded = [
+        Encoded("cujpegxl", f"d={d}", cujpegxl(source.stem, rung, nv12_arr, d))
+        for d in cfg.distances
+    ]
+    if encode_references:
+        encoded.extend(
+            Encoded("libjxl", f"d={d}", pylibjxl.encode(reference, d)) for d in cfg.distances
+        )
+        encoded.extend(
+            Encoded("nvjpeg", f"q={q}", pynvjpeg.encode(nv12_arr, width, height, q, cfg.device))
+            for q in cfg.qualities
+        )
+    return ImageJob(source.name, rung.name, width, height, reference, encoded)
+
+
+def score_image(job: ImageJob) -> list[Row]:
+    return [
+        _row(job.image, job.resolution, e.codec, e.param, len(e.data), job.width, job.height,
+             job.reference, decode_jpeg(e.data) if e.codec == "nvjpeg" else pylibjxl.decode(e.data))
+        for e in job.encoded
+    ]
+
+
+def bench_images(
+    frames: list[pathlib.Path],
+    rung: cp.Rung,
+    cfg: BenchConfig,
+    cujpegxl: CujpegxlFn,
+    cached: dict[tuple[str, str, str, str], Row] | None,
+    jobs: int,
+) -> list[Row]:
+    """Encode in this process and decode and score in `jobs` worker processes.
+
+    Encoding stays here so that the GPU codecs use a single CUDA context; the
+    CPU-bound decoding and scoring dominate the runtime. The workers are spawned
+    rather than forked, since a forked child cannot use the parent's CUDA state.
+    At most 2 * `jobs` images are in flight to bound the memory held by queued
+    references. Rows are returned in frame order, as with a serial run.
+    """
     rows: list[Row] = []
+    pending: collections.deque[tuple[concurrent.futures.Future, list[Row]]] = (
+        collections.deque())
 
-    for distance in cfg.distances:
-        jxl = cujpegxl(source.stem, rung, nv12_arr, distance)
-        decoded = pylibjxl.decode(jxl)
-        rows.append(_row(name, rung.name, "cujpegxl", f"d={distance}", len(jxl),
-                         width, height, reference, decoded))
+    def collect_oldest() -> None:
+        future, cached_rows = pending.popleft()
+        rows.extend(future.result())
+        rows.extend(cached_rows)
 
-    if cached is None:
-        for distance in cfg.distances:
-            jxl = pylibjxl.encode(reference, distance)
-            decoded = pylibjxl.decode(jxl)
-            rows.append(_row(name, rung.name, "libjxl", f"d={distance}", len(jxl),
-                             width, height, reference, decoded))
-
-        for quality in cfg.qualities:
-            jpg = pynvjpeg.encode(nv12_arr, width, height, quality, cfg.device)
-            decoded = decode_jpeg(jpg)
-            rows.append(_row(name, rung.name, "nvjpeg", f"q={quality}", len(jpg),
-                             width, height, reference, decoded))
-    else:
-        rows.extend(cached[(rung.name, name, "libjxl", f"d={d}")] for d in cfg.distances)
-        rows.extend(cached[(rung.name, name, "nvjpeg", f"q={q}")] for q in cfg.qualities)
-
+    with concurrent.futures.ProcessPoolExecutor(
+        jobs, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        for source in frames:
+            job = encode_image(source, rung, cfg, cujpegxl, encode_references=cached is None)
+            cached_rows = [] if cached is None else [
+                *(cached[(rung.name, source.name, "libjxl", f"d={d}")] for d in cfg.distances),
+                *(cached[(rung.name, source.name, "nvjpeg", f"q={q}")] for q in cfg.qualities),
+            ]
+            pending.append((pool.submit(score_image, job), cached_rows))
+            if len(pending) > 2 * jobs:
+                collect_oldest()
+        while pending:
+            collect_oldest()
     return rows
 
 
@@ -314,6 +376,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Score the cujpegxl .jxl files in this directory instead of encoding.",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=os.cpu_count(),
+        help="Worker processes that decode and score (default: CPU count).",
+    )
     args = parser.parse_args(argv)
 
     cfg = BenchConfig(
@@ -334,9 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         else device_cujpegxl(cfg.device)
     )
 
-    all_rows: list[Row] = []
-    for source in frames:
-        all_rows.extend(bench_image(source, rung, cfg, cujpegxl, cached))
+    all_rows = bench_images(frames, rung, cfg, cujpegxl, cached, args.jobs)
 
     print(_format_table(all_rows))
 
