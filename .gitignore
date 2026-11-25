@@ -16,6 +16,11 @@ eval_dataset/cache/
 eval_dataset/masters/
 eval_dataset/out/
 
+# Tuning dataset generated data (originals, masters, NV12 corpus)
+tuning_dataset/cache/
+tuning_dataset/masters/
+tuning_dataset/out/
+
 # Python
 __pycache__/
 *.pyc
