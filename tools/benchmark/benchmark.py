@@ -143,7 +143,8 @@ def generate_rgb_corpus(nv12_files: list[pathlib.Path], rung: cp.Rung) -> list[p
 
 def build_command(bench: pathlib.Path, nv12_files: list[pathlib.Path], rung: cp.Rung, *,
                   codec: str, iterations: int, warmup: int, device: int, distance: float = 1.0,
-                  quality: int = 90, effort: int = 7, profile: bool = False) -> list[str]:
+                  quality: int = 90, effort: int = 7, pipeline_depth: int | None = None,
+                  profile: bool = False) -> list[str]:
     if codec in ("libjxl", "gjxl"):
         cmd = [str(bench), str(rung.width), str(rung.height), str(iterations), str(warmup),
                str(distance), str(effort)]
@@ -159,6 +160,8 @@ def build_command(bench: pathlib.Path, nv12_files: list[pathlib.Path], rung: cp.
         "--device", str(device),
     ]
     cmd += ["--distance", str(distance)] if codec == "cujpegxl" else ["--quality", str(quality)]
+    if pipeline_depth is not None:
+        cmd += ["--pipeline-depth", str(pipeline_depth)]
     if profile:
         cmd.append("--profile")
     cmd += [str(p) for p in nv12_files]
@@ -200,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quality", type=int, default=90, help="nvJPEG only.")
     parser.add_argument("--effort", type=int, default=None,
                         help="libjxl and gjxl only (1..10; default 7).")
+    parser.add_argument("--pipeline-depth", type=int, default=None,
+                        help="cujpegxl only: frames in flight (default: encode_bench's).")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument(
         "--profile",
@@ -233,6 +238,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--effort is only supported with --codec=libjxl or --codec=gjxl")
     if args.effort is not None and not 1 <= args.effort <= 10:
         parser.error("--effort must be in [1, 10]")
+    if args.pipeline_depth is not None and args.codec != "cujpegxl":
+        parser.error("--pipeline-depth is only supported with --codec=cujpegxl")
+    if args.pipeline_depth is not None and args.pipeline_depth < 1:
+        parser.error("--pipeline-depth must be a positive integer")
     if args.codec == "gjxl" and args.device != 0:
         parser.error("gjxl uses CUDA device 0; set CUDA_VISIBLE_DEVICES to select another GPU")
 
@@ -257,7 +266,8 @@ def _invoke_bench(bench: pathlib.Path, nv12_files: list[pathlib.Path], args: arg
                   rung: cp.Rung) -> int:
     cmd = build_command(bench, nv12_files, rung, codec=args.codec, iterations=args.iterations,
                         warmup=args.warmup, device=args.device, distance=args.distance,
-                        quality=args.quality, effort=args.effort or 7, profile=args.profile)
+                        quality=args.quality, effort=args.effort or 7,
+                        pipeline_depth=args.pipeline_depth, profile=args.profile)
     print(f"running: {' '.join(cmd)}", file=sys.stderr)
     completed = subprocess.run(cmd, check=False)
     return completed.returncode
