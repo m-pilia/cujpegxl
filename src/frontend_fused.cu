@@ -4,6 +4,7 @@
 #include "frontend_fused.h"
 
 #include <algorithm>
+#include <cmath>
 #include <type_traits>
 
 #include <cuda_fp16.h>
@@ -265,7 +266,7 @@ __device__ inline void accumulate_coeff_cost(float coeff, int fx, int fy, int n,
 }
 
 __device__ inline float candidate_cost(int n, float dist, float rate, float lambda) {
-    return static_cast<float>(n * n) * dist + lambda * rate;
+    return static_cast<float>(n * n) * dist + lambda * (rate + TRANSFORM_SIGNALING_BITS);
 }
 
 constexpr std::uint32_t WHOLE32_LAYOUT{0x20202020u};
@@ -911,8 +912,8 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     frontend_fused_kernel(cudaTextureObject_t luma_tex, cudaTextureObject_t chroma_tex,
                           std::size_t width, std::size_t height, std::size_t bw, std::size_t bh,
                           float km0, float km1, float km2, float km3, float mul_pb, float add_pb,
-                          float qgsf, __half* __restrict__ coeffs, std::int8_t* __restrict__ acs,
-                          float* __restrict__ adaptive_field,
+                          float qgsf, float lambda, __half* __restrict__ coeffs,
+                          std::int8_t* __restrict__ acs, float* __restrict__ adaptive_field,
                           std::uint32_t* __restrict__ field_histogram) {
     extern __shared__ __align__(16) unsigned char workspace_bytes[];
     float* workspace{reinterpret_cast<float*>(workspace_bytes)};
@@ -1113,8 +1114,7 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
 
     const std::size_t cplane{bw * bh * COEFFS_PER_BLOCK};
     const std::uint32_t layout{select_transforms(workspace, tbx0, tby0, bw, tile_bw, tile_bh, qgsf,
-                                                 TRANSFORM_SELECT_LAMBDA, acs, coeffs + cplane,
-                                                 tid)};
+                                                 lambda, acs, coeffs + cplane, tid)};
     // Sharp B overlaps the selection rows.
     __syncthreads();
 
@@ -1228,6 +1228,8 @@ bool encode_frontend(const Nv12Textures& image, std::size_t width, std::size_t h
     const QuantCalibration uniform{calibrate_quant(quant_dc_float, scale, 0.0f)};
     const float qgsf{static_cast<float>(quant_field_value(scale, uniform.inv_global_scale)) *
                      uniform.global_scale_float};
+    const float lambda{static_cast<float>(TRANSFORM_SELECT_LAMBDA *
+                                          std::pow(distance, TRANSFORM_SELECT_LAMBDA_EXPONENT))};
 
     // PerBlockModulations exponent -> multiplicative field mapping.
     const float base_level{0.48f * scale};
@@ -1266,7 +1268,7 @@ bool encode_frontend(const Nv12Textures& image, std::size_t width, std::size_t h
                     static_cast<unsigned int>((bh + TB - 1) / TB)};
     frontend_fused_kernel<<<grid, block, WORKSPACE_BYTES, stream>>>(
         image.luma(), image.chroma(), width, height, bw, bh, km0, km1, km2, km3, mul_pb, add_pb,
-        qgsf, coeffs, acs, adaptive_field, field_histogram);
+        qgsf, lambda, coeffs, acs, adaptive_field, field_histogram);
     calibrate_field_kernel<<<1, CALIBRATE_THREADS, 0, stream>>>(field_histogram, quant_dc_float,
                                                                 calibration);
     quantize_field_kernel<<<(blocks + FIELD_THREADS - 1) / FIELD_THREADS, FIELD_THREADS, 0,
