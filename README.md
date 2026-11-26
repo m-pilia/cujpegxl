@@ -9,14 +9,26 @@ This project is a CUDA port of a JPEG XL encoder, implementing a GPU- and real-t
 ## Goals
 
 * Conformance. The encoded image must be readable by any standard-conforming decoder.
-* Real-time performance with 4K resolution inputs.
+* Real-time performance with 4K resolution inputs on a constrained device.
 
-## Status
+## Speed
 
-The project is still in an early development stage, and further iterations are required to improve compression quality, runtime performance, feature support, and general robustness.
+| Platform   | fps  |
+|------------|------|
+| GTX 1080Ti |  325 |
+| Tegra T234 |  64  |
 
-- Current quality/size ratio is close to the reference JPEG XL at mid compression rate, but it falls off a bit at high or low compression settings. Substantially better than JPEG, with 40-60% better compression rate at equal quality, and 5-50% better quality (SSIMULACRA2) at equal compression rate (especially better at higher compression rates), but inferior to the libjxl JPEG XL implementation (on average 15% worse compression rate at comparable quality).
-- Performance is currently limited (it achieves sustained 320 fps at 4K resolution on a GTX 1080Ti + Ryzen 7 2700X). The future ambition would be to sustain 15 fps at 4K resolution using a limited slice (ideally <10%) of an embedded/constrained device (e.g. a Jetson Orin Nano). Tegra- and RTX-specific optimizations (FP16 calculations, tensor core usage, etc.) are not implemented yet.
+On a T234 SoC (15 W mode) encoding a 4K frame uses 16 ms of GPU time and 36 ms of CPU core time.
+
+Maximum throughput can be achieved by pipelining multiple frames. Optimal pipeline depth depends on the target hardware, the experiments above use a depth of 3 frames on the 1080Ti and 2 frames on the T234.
+
+## Quality
+
+Quality is close to libjxl. Some algorithmic approximations trade off a small amount of quality and compression rate in exchange for speed.
+
+![ssimulacra2](doc/2026-11-26_ssimulacra2.png)
+
+The results above can be reproduced with the 100-image subset of `//eval_dataset` at 2160p resolution (`bazelisk run //eval_dataset:prepare_dataset -- --resolution 2160p --limit 100 ...`). See [Evaluation tools](#evaluation-tools) below for details.
 
 ## Usage
 
@@ -71,10 +83,6 @@ Some features are not implemented:
 A small development set of freely licensed images is bundled in [//data:frames](https://github.com/m-pilia/cujpegxl/tree/master/data). See [data/LICENSE.txt](https://github.com/m-pilia/cujpegxl/blob/master/data/LICENSE.txt) for credits and respective licenses.
 
 The `//eval_dataset` package implements tooling to generate a reproducible evaluation dataset using high-quality and free-license images, while `//tools/quality_benchmark` implements comparative compression quality benchmarking, see [eval_dataset/README.md](https://github.com/m-pilia/cujpegxl/blob/master/eval_dataset/README.md) for information.
-
-Evaluation results using a 100 image subset of the evaluation dataset at 2160p resolution (`bazelisk run //eval_dataset:prepare_dataset -- --resolution 2160p --limit 100 ...`):
-
-![ssimulacra2](doc/2026-10-29_ssimulacra2.png)
 
 ## Code checks
 
