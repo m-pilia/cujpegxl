@@ -1,45 +1,41 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
+// Python.h must precede the standard headers.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
 #include <cuda_runtime.h>
 
-#include <pybind11/numpy.h>
-#include <pybind11/pybind11.h>
-
 #include "tools/benchmark/nvjpeg_encoder.h"
 
-namespace py = pybind11;
+namespace nb = nanobind;
+using namespace nb::literals;
 
 namespace {
 
-py::bytes encode_jpeg(const py::array_t<std::uint8_t>& nv12, std::uint32_t width,
-                      std::uint32_t height, int quality, int device) {
-    const py::buffer_info info{nv12.request()};
+nb::bytes encode_jpeg(const nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>& nv12,
+                      std::uint32_t width, std::uint32_t height, int quality, int device) {
     const std::size_t expected{static_cast<std::size_t>(width) * height * 3 / 2};
-    if (static_cast<std::size_t>(info.size) != expected) {
+    if (nv12.size() != expected) {
         throw std::invalid_argument("nv12 array must hold width*height*3/2 bytes");
-    }
-    if ((nv12.flags() & py::array::c_style) == 0) {
-        throw std::invalid_argument("nv12 array must be C-contiguous");
     }
     if (cudaSetDevice(device) != cudaSuccess) {
         throw std::runtime_error("cudaSetDevice failed");
     }
-    const cujpegxl::tools::DevicePlanarYuv yuv{static_cast<const std::uint8_t*>(info.ptr), width,
-                                               height};
+    const cujpegxl::tools::DevicePlanarYuv yuv{nv12.data(), width, height};
     cujpegxl::tools::NvjpegEncoder encoder{quality, width, height};
     const cujpegxl::tools::JpegView jpeg{encoder.encode(yuv)};
-    return py::bytes(reinterpret_cast<const char*>(jpeg.data), jpeg.size);
+    return nb::bytes(jpeg.data, jpeg.size);
 }
 
 }  // namespace
 
-PYBIND11_MODULE(pynvjpeg, m) {
+NB_MODULE(pynvjpeg, m) {
     m.doc() = "nvJPEG encoder binding for the quality benchmark";
-    m.def("encode", &encode_jpeg, py::arg("nv12"), py::arg("width"), py::arg("height"),
-          py::arg("quality"), py::arg("device") = 0);
+    m.def("encode", &encode_jpeg, "nv12"_a, "width"_a, "height"_a, "quality"_a, "device"_a = 0);
 }

@@ -6,14 +6,17 @@
 // (butteraugli, ssimulacra2, PSNR) computed against the reference libjxl
 // implementations so the numbers match cjxl's distance calibration.
 
+// Python.h must precede the standard headers.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <memory>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 #include <jxl/decode.h>
@@ -29,10 +32,8 @@
 #include "lib/jxl/image_metadata.h"
 #include "tools/ssimulacra2.h"
 
-#include <pybind11/numpy.h>
-#include <pybind11/pybind11.h>
-
-namespace py = pybind11;
+namespace nb = nanobind;
+using namespace nb::literals;
 
 namespace {
 
@@ -58,17 +59,13 @@ struct Planes {
     const std::uint8_t* rgb{nullptr};
 };
 
-Planes take_rgb(const py::array_t<std::uint8_t>& image) {
-    const py::buffer_info info{image.request()};
-    if (info.ndim != 3 || info.shape[2] != 3) {
-        throw std::invalid_argument("expected an HxWx3 uint8 image");
-    }
-    if ((image.flags() & py::array::c_style) == 0) {
-        throw std::invalid_argument("image must be C-contiguous");
-    }
-    return Planes{static_cast<std::uint32_t>(info.shape[1]),
-                  static_cast<std::uint32_t>(info.shape[0]),
-                  static_cast<const std::uint8_t*>(info.ptr)};
+using RgbImage =
+    nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 3>, nb::c_contig, nb::device::cpu>;
+using DecodedImage = nb::ndarray<nb::numpy, std::uint8_t, nb::shape<-1, -1, 3>>;
+
+Planes take_rgb(const RgbImage& image) {
+    return Planes{static_cast<std::uint32_t>(image.shape(1)),
+                  static_cast<std::uint32_t>(image.shape(0)), image.data()};
 }
 
 void check_same_size(const Planes& a, const Planes& b) {
@@ -114,7 +111,7 @@ jxl::ImageBundle imagebundle_from_rgb(JxlMemoryManager* mm, jxl::ImageMetadata* 
     return bundle;
 }
 
-py::bytes encode_jxl(const py::array_t<std::uint8_t>& rgb, float distance) {
+nb::bytes encode_jxl(const RgbImage& rgb, float distance) {
     const Planes p{take_rgb(rgb)};
     JxlEncoder* enc{JxlEncoderCreate(nullptr)};
     if (enc == nullptr) {
@@ -185,11 +182,10 @@ py::bytes encode_jxl(const py::array_t<std::uint8_t>& rgb, float distance) {
             throw std::runtime_error("JxlEncoderProcessOutput failed");
         }
     }
-    return py::bytes(reinterpret_cast<const char*>(out.data()), out.size());
+    return nb::bytes(out.data(), out.size());
 }
 
-py::object decode_jxl(const py::bytes& data) {
-    std::string bytes{data};
+DecodedImage decode_jxl(const nb::bytes& data) {
     JxlDecoder* dec{JxlDecoderCreate(nullptr)};
     if (dec == nullptr) {
         throw std::runtime_error("JxlDecoderCreate failed");
@@ -203,13 +199,13 @@ py::object decode_jxl(const py::bytes& data) {
         JXL_DEC_SUCCESS) {
         throw std::runtime_error("JxlDecoderSubscribeEvents failed");
     }
-    JxlDecoderSetInput(dec, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+    JxlDecoderSetInput(dec, static_cast<const std::uint8_t*>(data.data()), data.size());
     JxlDecoderCloseInput(dec);
 
     JxlPixelFormat pixfmt{3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
     std::uint32_t width{0};
     std::uint32_t height{0};
-    std::vector<std::uint8_t> pixels{};
+    auto pixels{std::make_unique<std::vector<std::uint8_t>>()};
     for (;;) {
         const JxlDecoderStatus status{JxlDecoderProcessInput(dec)};
         if (status == JXL_DEC_SUCCESS) {
@@ -227,8 +223,9 @@ py::object decode_jxl(const py::bytes& data) {
             if (JxlDecoderImageOutBufferSize(dec, &pixfmt, &size) != JXL_DEC_SUCCESS) {
                 throw std::runtime_error("JxlDecoderImageOutBufferSize failed");
             }
-            pixels.resize(size);
-            if (JxlDecoderSetImageOutBuffer(dec, &pixfmt, pixels.data(), size) != JXL_DEC_SUCCESS) {
+            pixels->resize(size);
+            if (JxlDecoderSetImageOutBuffer(dec, &pixfmt, pixels->data(), size) !=
+                JXL_DEC_SUCCESS) {
                 throw std::runtime_error("JxlDecoderSetImageOutBuffer failed");
             }
         } else if (status == JXL_DEC_FULL_IMAGE) {
@@ -241,14 +238,15 @@ py::object decode_jxl(const py::bytes& data) {
         throw std::runtime_error("decoded image has zero dimensions");
     }
 
-    std::vector<py::ssize_t> shape{static_cast<py::ssize_t>(height),
-                                   static_cast<py::ssize_t>(width), 3};
-    py::array_t<std::uint8_t> out(shape);
-    std::memcpy(out.mutable_data(), pixels.data(), pixels.size());
-    return out;
+    std::uint8_t* const pixel_data{pixels->data()};
+    const nb::capsule owner{pixels.get(), [](void* owned) noexcept {
+                                delete static_cast<std::vector<std::uint8_t>*>(owned);
+                            }};
+    pixels.release();
+    return DecodedImage{pixel_data, {height, width, 3}, owner};
 }
 
-double butteraugli_score(const py::array_t<std::uint8_t>& a, const py::array_t<std::uint8_t>& b) {
+double butteraugli_score(const RgbImage& a, const RgbImage& b) {
     const Planes pa{take_rgb(a)};
     const Planes pb{take_rgb(b)};
     check_same_size(pa, pb);
@@ -273,7 +271,7 @@ double butteraugli_score(const py::array_t<std::uint8_t>& a, const py::array_t<s
     return jxl::ButteraugliScoreFromDiffmap(diffmap, &params);
 }
 
-double ssimulacra2_score(const py::array_t<std::uint8_t>& a, const py::array_t<std::uint8_t>& b) {
+double ssimulacra2_score(const RgbImage& a, const RgbImage& b) {
     const Planes pa{take_rgb(a)};
     const Planes pb{take_rgb(b)};
     check_same_size(pa, pb);
@@ -289,7 +287,7 @@ double ssimulacra2_score(const py::array_t<std::uint8_t>& a, const py::array_t<s
     return std::move(result).value_().Score();
 }
 
-double psnr_score(const py::array_t<std::uint8_t>& a, const py::array_t<std::uint8_t>& b) {
+double psnr_score(const RgbImage& a, const RgbImage& b) {
     const Planes pa{take_rgb(a)};
     const Planes pb{take_rgb(b)};
     check_same_size(pa, pb);
@@ -308,11 +306,11 @@ double psnr_score(const py::array_t<std::uint8_t>& a, const py::array_t<std::uin
 
 }  // namespace
 
-PYBIND11_MODULE(pylibjxl, m) {
+NB_MODULE(pylibjxl, m) {
     m.doc() = "libjxl encode/decode + quality metrics for the quality benchmark";
-    m.def("encode", &encode_jxl, py::arg("rgb"), py::arg("distance") = 1.0f);
-    m.def("decode", &decode_jxl, py::arg("data"));
-    m.def("butteraugli", &butteraugli_score, py::arg("reference"), py::arg("distorted"));
-    m.def("ssimulacra2", &ssimulacra2_score, py::arg("reference"), py::arg("distorted"));
-    m.def("psnr", &psnr_score, py::arg("reference"), py::arg("distorted"));
+    m.def("encode", &encode_jxl, "rgb"_a, "distance"_a = 1.0f);
+    m.def("decode", &decode_jxl, "data"_a);
+    m.def("butteraugli", &butteraugli_score, "reference"_a, "distorted"_a);
+    m.def("ssimulacra2", &ssimulacra2_score, "reference"_a, "distorted"_a);
+    m.def("psnr", &psnr_score, "reference"_a, "distorted"_a);
 }

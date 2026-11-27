@@ -46,8 +46,8 @@ import numpy as np
 from PIL import Image
 
 import corpus_prep as cp
+import cujpegxl
 import jxl_dir
-import pycujpegxl
 import pylibjxl
 import pynvjpeg
 
@@ -97,9 +97,14 @@ class BenchConfig:
 CujpegxlFn = Callable[[str, cp.Rung, np.ndarray, float], bytes]
 
 
-def device_cujpegxl(device: int) -> CujpegxlFn:
+def device_cujpegxl(device: int, rung: cp.Rung) -> CujpegxlFn:
+    encoder = cujpegxl.Encoder(rung.width, rung.height, device=device)
+
     def encode(frame: str, rung: cp.Rung, nv12: np.ndarray, distance: float) -> bytes:
-        return pycujpegxl.encode(nv12, rung.width, rung.height, distance, device)
+        luma_bytes = rung.width * rung.height
+        encoder.configure(rung.width, rung.height, distance)
+        return encoder.encode(nv12[:luma_bytes].reshape(rung.height, rung.width),
+                              nv12[luma_bytes:].reshape((rung.height + 1) // 2, -1))
 
     return encode
 
@@ -188,7 +193,7 @@ def encode_image(
     source: pathlib.Path,
     rung: cp.Rung,
     cfg: BenchConfig,
-    cujpegxl: CujpegxlFn,
+    encode_cujpegxl: CujpegxlFn,
     encode_references: bool,
 ) -> ImageJob:
     """Encode one frame with cujpegxl and, if `encode_references`, with libjxl and nvJPEG."""
@@ -201,7 +206,7 @@ def encode_image(
     reference = cp.nv12_to_rgb(nv12, width, height)
 
     encoded = [
-        Encoded("cujpegxl", f"d={d}", cujpegxl(source.stem, rung, nv12_arr, d))
+        Encoded("cujpegxl", f"d={d}", encode_cujpegxl(source.stem, rung, nv12_arr, d))
         for d in cfg.distances
     ]
     if encode_references:
@@ -227,7 +232,7 @@ def bench_images(
     frames: list[pathlib.Path],
     rung: cp.Rung,
     cfg: BenchConfig,
-    cujpegxl: CujpegxlFn,
+    encode_cujpegxl: CujpegxlFn,
     cached: dict[tuple[str, str, str, str], Row] | None,
     jobs: int,
 ) -> list[Row]:
@@ -252,7 +257,8 @@ def bench_images(
         jobs, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
         for source in frames:
-            job = encode_image(source, rung, cfg, cujpegxl, encode_references=cached is None)
+            job = encode_image(source, rung, cfg, encode_cujpegxl,
+                               encode_references=cached is None)
             cached_rows = [] if cached is None else [
                 *(cached[(rung.name, source.name, "libjxl", f"d={d}")] for d in cfg.distances),
                 *(cached[(rung.name, source.name, "nvjpeg", f"q={q}")] for q in cfg.qualities),
@@ -396,13 +402,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.cached_input is not None
         else None
     )
-    cujpegxl = (
+    encode_cujpegxl = (
         file_cujpegxl(args.jxl_dir, frames, rung, cfg.distances)
         if args.jxl_dir is not None
-        else device_cujpegxl(cfg.device)
+        else device_cujpegxl(cfg.device, rung)
     )
 
-    all_rows = bench_images(frames, rung, cfg, cujpegxl, cached, args.jobs)
+    all_rows = bench_images(frames, rung, cfg, encode_cujpegxl, cached, args.jobs)
 
     print(_format_table(all_rows))
 

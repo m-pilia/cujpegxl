@@ -2,45 +2,37 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@cujpegxl_pip//:requirements.bzl", "requirement")
-load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
-load("@rules_cuda//cuda:defs.bzl", "cuda_library")
+load("@nanobind_bazel//:build_defs.bzl", "nanobind_extension")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 
-cuda_library(
-    name = "nv12_host_encode",
-    testonly = True,
-    srcs = ["nv12_host_encode.cu"],
-    hdrs = ["nv12_host_encode.h"],
+nanobind_extension(
+    name = "cujpegxl",
+    srcs = ["cujpegxl.cc"],
     visibility = ["//visibility:public"],
     deps = [
-        "//src:device_support",
-        "//src:frame_encoder",
-        "//src:worker_pool",
-    ],
-)
-
-pybind_extension(
-    name = "pycujpegxl",
-    srcs = ["pycujpegxl.cc"],
-    testonly = True,
-    visibility = ["//visibility:public"],
-    deps = [
-        ":nv12_host_encode",
         "//:cujpegxl_headers",
+        "//src:caller_context",
         "//src:cujpegxl_lib",
         "@cuda//:cuda_runtime_static",
     ],
 )
 
+nanobind_extension(
+    name = "device_array",
+    testonly = True,
+    srcs = ["device_array.cc"],
+    deps = ["@cuda//:cuda_runtime_static"],
+)
+
 py_test(
-    name = "pycujpegxl_test",
-    srcs = ["pycujpegxl_test.py"],
+    name = "cujpegxl_test",
+    srcs = ["cujpegxl_test.py"],
     imports = ["."],
     tags = [
-        # The instrumented pybind extension cannot be dlopen'd by an uninstrumented CPython
+        # The instrumented extension cannot be dlopen'd by an uninstrumented CPython
         "no-sanitizers",
     ],
-    deps = [":pycujpegxl"],
+    deps = [":cujpegxl"],
 )
 
 py_binary(
@@ -50,18 +42,19 @@ py_binary(
     imports = ["."],
     visibility = ["//visibility:public"],
     deps = [
-        ":pycujpegxl",
+        ":cujpegxl",
         requirement("numpy"),
     ],
 )
 
 py_test(
-    name = "pycujpegxl_encode_gpu_test",
-    srcs = ["pycujpegxl_encode_gpu_test.py"],
+    name = "cujpegxl_encode_gpu_test",
+    srcs = ["cujpegxl_encode_gpu_test.py"],
     imports = ["."],
     tags = ["gpu"],
     deps = [
-        ":pycujpegxl",
+        ":cujpegxl",
+        ":device_array",
         "//tools/determinism:determinism_runner_lib",
         requirement("numpy"),
     ],

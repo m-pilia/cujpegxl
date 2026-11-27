@@ -25,7 +25,7 @@ import numpy as np
 from PIL import Image
 
 import corpus_prep as cp
-import pycujpegxl
+import cujpegxl
 import reference
 
 _DJXL = pathlib.Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else pathlib.Path("djxl")
@@ -61,13 +61,17 @@ class LadderConformanceTest(unittest.TestCase):
     def _run_rung(self, rung: cp.Rung) -> None:
         width, height = rung.width, rung.height
         worst = float("inf")
+        encoder = cujpegxl.Encoder(width, height, _DISTANCE)
+        self.addCleanup(encoder.close)
         for source in _FRAMES:
             rgb_4k = cp.load_rgb(source)
             scaled = cp.box_downscale(rgb_4k, rung.factor)
             nv12 = np.frombuffer(cp.rgb_to_nv12(scaled), dtype=np.uint8)
+            luma = nv12[: width * height].reshape(height, width)
+            chroma = nv12[width * height :].reshape((height + 1) // 2, -1)
 
-            jxl = pycujpegxl.encode(nv12, width, height, _DISTANCE)
-            jxl2 = pycujpegxl.encode(nv12, width, height, _DISTANCE)
+            jxl = encoder.encode(luma, chroma)
+            jxl2 = encoder.encode(luma, chroma)
             self.assertEqual(jxl, jxl2, f"{source.name} {rung.name}: non-deterministic encode")
 
             with tempfile.TemporaryDirectory() as scratch:

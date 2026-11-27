@@ -113,7 +113,7 @@ py_test(
     tags = ["gpu"],
     deps = [
         ":reference",
-        "//python:pycujpegxl",
+        "//python:cujpegxl",
         "//tools/corpus:corpus_prep_lib",
         requirement("numpy"),
         requirement("pillow"),

@@ -32,7 +32,9 @@ The results above can be reproduced with the 100-image subset of `//eval_dataset
 
 ## Usage
 
-The project exposes a versioned C API/ABI in `cujpegxl/cujpegxl.h`.
+### C and C++
+
+The project exposes a versioned C API/ABI in `cujpegxl/cujpegxl.h`. See also [examples/api_usage](https://github.com/m-pilia/cujpegxl/tree/master/examples/api_usage) for an API usage example in C++.
 
 ```c
 #include "cujpegxl/cujpegxl.h"
@@ -72,11 +74,26 @@ while (cujpegxl_encoder_receive(encoder, &encoded) == CUJPEGXL_OK) {
 cujpegxl_encoder_destroy(encoder);
 ```
 
-See [examples/api_usage](https://github.com/m-pilia/cujpegxl/tree/master/examples/api_usage) for an API usage example.
+### Python
+
+Python bindings are provided in [//python:cujpegxl](https://github.com/m-pilia/cujpegxl/blob/master/python/BUILD.bazel). A `cujpegxl.Encoder` is a pipelined encoder, and takes input buffers either from device memory through DLPack or `__cuda_array_interface__` (e.g. PyTorch, CuPy, JAX or Numba arrays) or from host memory through DLPack or the [buffer protocol](https://docs.python.org/3/c-api/buffer.html) (e.g. NumPy arrays or CPU PyTorch tensors).
+
+```python
+import cujpegxl
+
+# luma: (2160, 3840) and chroma: (1080, 3840) uint8 arrays, e.g. CUDA tensors.
+with cujpegxl.Encoder(3840, 2160, distance=1.0, pipeline_depth=2) as encoder:
+    for luma, chroma in frames:
+        if encoder.in_flight == encoder.pipeline_depth:
+            file.write(encoder.receive())
+        encoder.submit(luma, chroma, stream=stream)  # the stream the planes were written on
+    while encoder.in_flight:
+        file.write(encoder.receive())
+```
+
+### Build system integration
 
 See examples for integration in Bazel ([examples/bazel_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/bazel_consumer)) and CMake ([examples/cmake_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/cmake_consumer)) projects.
-
-Python bindings are provided in [//python:pycujpegxl](https://github.com/m-pilia/cujpegxl/blob/master/python/BUILD.bazel). Currently they take host buffers as input and are meant primarily for evaluation, not for high-performance applications.
 
 Target CUDA architecture(s) can be specified with the `--@rules_cuda//cuda:archs` flag, e.g.:
 
