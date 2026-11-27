@@ -1,10 +1,10 @@
-# cujpegxl - CUDA-accelerated JPEG XL encoder
+# cujpegxl - GPU CUDA-accelerated JPEG XL encoder
 
 ![logo](doc/logo_light.svg)
 
 [![CI](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml/badge.svg)](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml)
 
-This project is a CUDA port of a JPEG XL encoder, implementing a GPU- and real-time-friendly subset of the JPEG XL algorithm.
+This project is a GPU-accelerated CUDA implementation of a JPEG XL encoder, covering a GPU- and real-time-friendly subset of the JPEG XL algorithm.
 
 ## Goals
 
@@ -20,7 +20,7 @@ This project is a CUDA port of a JPEG XL encoder, implementing a GPU- and real-t
 
 On a T234 SoC (15 W mode) encoding a 4K frame uses 16 ms of GPU time and 36 ms of CPU core time.
 
-Maximum throughput can be achieved by pipelining multiple frames. Optimal pipeline depth depends on the target hardware, the experiments above use a depth of 3 frames on the 1080Ti and 2 frames on the T234.
+Maximum throughput can be achieved by pipelining multiple frames. Optimal pipeline depth depends on the target hardware, the results above use a depth of 3 frames on the 1080Ti and 2 frames on the T234.
 
 ## Quality
 
