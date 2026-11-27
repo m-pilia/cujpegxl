@@ -12,10 +12,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <cudaTypedefs.h>
 #include <cuda_runtime.h>
 
 #include <jxl/decode.h>
@@ -154,6 +156,20 @@ void CUDART_CB delay_stream(void* /*user_data*/) {
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
 }
 
+// nullopt when the driver cannot be queried.
+std::optional<CUcontext> current_context() {
+    void* get_current{nullptr};
+    cudaDriverEntryPointQueryResult found{};
+    CUcontext context{nullptr};
+    if (cudaGetDriverEntryPointByVersion("cuCtxGetCurrent", &get_current, 4000, cudaEnableDefault,
+                                         &found) != cudaSuccess ||
+        found != cudaDriverEntryPointSuccess ||
+        reinterpret_cast<PFN_cuCtxGetCurrent_v4000>(get_current)(&context) != CUDA_SUCCESS) {
+        return std::nullopt;
+    }
+    return context;
+}
+
 struct DecodedImage {
     std::uint32_t xs{0};
     std::uint32_t ys{0};
@@ -250,6 +266,40 @@ TEST(CujpegxlEncodeGpu, TooSmallBufferReports) {
     EXPECT_GT(output.size, buffer.size());
 
     cujpegxl_encoder_destroy(encoder);
+}
+
+// A fresh thread has no current context, so any context the encoder leaves
+// current shows.
+TEST(CujpegxlEncodeGpu, KeepsCallerContext) {
+    const cujpegxl_config config{512, 512, 1.0f};
+
+    DeviceNv12 nv12{};
+    ASSERT_TRUE(upload_nv12(sawtooth_nv12(config.width, config.height), nv12));
+    std::size_t bound{0};
+    ASSERT_EQ(cujpegxl_max_output_size(&config, &bound), CUJPEGXL_OK);
+    std::vector<std::uint8_t> buffer(bound, 0);
+    cujpegxl_output output{buffer.data(), 0, buffer.size()};
+    const cujpegxl_nv12_input input{nv12.luma, nv12.chroma, nv12.luma_pitch, nv12.chroma_pitch,
+                                    nullptr};
+
+    std::thread caller{[&] {
+        const std::optional<CUcontext> none{CUcontext{nullptr}};
+        ASSERT_EQ(current_context(), none);
+        cujpegxl_encoder* encoder{nullptr};
+        ASSERT_EQ(cujpegxl_encoder_create(&config, 0, 1, &encoder), CUJPEGXL_OK);
+        EXPECT_EQ(current_context(), none);
+        ASSERT_EQ(cujpegxl_encoder_submit(encoder, &input, &output), CUJPEGXL_OK);
+        EXPECT_EQ(current_context(), none);
+        cujpegxl_output* received{nullptr};
+        EXPECT_EQ(cujpegxl_encoder_receive(encoder, &received), CUJPEGXL_OK);
+        cujpegxl_encoder_destroy(encoder);
+        EXPECT_EQ(current_context(), none);
+    }};
+    caller.join();
+
+    DecodedImage decoded{};
+    ASSERT_TRUE(decode(output.data, output.size, decoded));
+    EXPECT_EQ(decoded.xs, config.width);
 }
 
 // The planes are copied on a caller stream held back by a host delay, and the

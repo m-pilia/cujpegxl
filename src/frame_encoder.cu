@@ -462,6 +462,9 @@ struct FrameEncoder::State {
         submitted_cv.notify_all();
         driver.join();
         copier.join();
+        // Also for the slots, released after the body: the calling thread's
+        // current device may differ.
+        cudaSetDevice(device);
         if (copy_stream != nullptr) {
             cudaStreamDestroy(copy_stream);
         }

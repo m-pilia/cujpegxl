@@ -8,6 +8,7 @@
 #include <new>
 #include <vector>
 
+#include "caller_context.h"
 #include "device_support.h"
 #include "frame_encoder.h"
 #include "src/bitstream/frame_assembly.h"
@@ -91,6 +92,7 @@ cujpegxl_status cujpegxl_encoder_create(const cujpegxl_config* config, int32_t d
     if (status != CUJPEGXL_OK) {
         return status;
     }
+    const cujpegxl::CallerContextGuard context_guard{};
     const cujpegxl::DeviceQuery device{cujpegxl::query_device_support(device_ordinal)};
     switch (device.support) {
         case cujpegxl::DeviceSupport::SUPPORTED:
@@ -145,6 +147,7 @@ cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegx
     if (in_flight == frame_encoder.pipeline_depth()) {
         return CUJPEGXL_PIPELINE_FULL;
     }
+    const cujpegxl::CallerContextGuard context_guard{};
     if (!frame_encoder.submit(static_cast<const std::uint8_t*>(input->luma), input->luma_pitch,
                               static_cast<const std::uint8_t*>(input->chroma), input->chroma_pitch,
                               static_cast<cudaStream_t>(input->stream), config.width, config.height,
@@ -180,6 +183,7 @@ cujpegxl_status cujpegxl_encoder_receive(cujpegxl_encoder* encoder, cujpegxl_out
 }
 
 void cujpegxl_encoder_destroy(cujpegxl_encoder* encoder) {
+    const cujpegxl::CallerContextGuard context_guard{};
     delete encoder;
 }
 

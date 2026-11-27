@@ -18,6 +18,13 @@ cc_library(
 )
 
 cuda_library(
+    name = "caller_context",
+    srcs = ["caller_context.cu"],
+    hdrs = ["caller_context.h"],
+    copts = RUNTIME_COPTS,
+)
+
+cuda_library(
     name = "device_support",
     srcs = ["device_support.cu"],
     hdrs = ["device_support.h"],
@@ -497,6 +504,7 @@ cc_library(
     srcs = ["cujpegxl.cc"],
     copts = RUNTIME_COPTS,
     deps = [
+        ":caller_context",
         ":device_support",
         ":frame_encoder",
         ":worker_pool",
