@@ -9,8 +9,8 @@ NV12 frames. Gjxl uses its public C API, so its timed call includes input
 conversion, upload, encoding, and output publication.
 
 Profiling for cujpegxl is exposed via --profile: it forwards to encode_bench's
---profile flag (single iteration, NVTX ranges, per-stage StageTiming breakdown)
-so a follow-up `nsys profile` or `ncu` capture is clean.
+--profile flag (single iteration, NVTX ranges, capture commands) so a
+follow-up `nsys profile` or `ncu` capture is clean.
 
 Usage:
   bazelisk run //tools/benchmark:benchmark -- --codec=cujpegxl
@@ -210,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         action="store_true",
         help="cujpegxl only: reduce iterations to 1, emit NVTX ranges, and print "
-        "per-stage timings (intended for nsys/ncu capture).",
+        "the nsys/ncu capture commands.",
     )
     parser.add_argument(
         "--data-dir",

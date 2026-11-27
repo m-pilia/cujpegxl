@@ -1,10 +1,9 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Sub-stage timing harness. The production encode path emits only three lumped
-// StageTiming records (frontend / entropy / assembly), which is too coarse to
-// attribute a per-workstream runtime change. This harness calls the *public*
-// sub-stage functions directly and wall-clock times each one; the production
+// Sub-stage timing harness, to attribute a per-workstream runtime change that
+// the end-to-end period cannot. This harness calls the *public* sub-stage
+// functions directly and wall-clock times each one; the production
 // functions are sync-free, so `timed` issues its own cudaDeviceSynchronize after
 // each sub-call, making the blocking wall time that sub-stage's GPU time (or,
 // for the host sub-stages, their CPU time). It deliberately mirrors the
@@ -13,8 +12,8 @@
 //
 // Numbers are for *relative* attribution: scratch is allocated once up front and
 // every sub-stage is followed by a device sync, so the sum differs from the
-// pipelined totals reported by //tools/benchmark:benchmark --profile, which
-// remains the canonical top-line metric.
+// pipelined period reported by //tools/benchmark:benchmark, which remains the
+// canonical top-line metric.
 //
 // Usage:
 //   bazelisk run //tools/stage_profiling:stage_profiler -- \

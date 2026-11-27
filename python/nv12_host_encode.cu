@@ -24,7 +24,7 @@ std::size_t nv12_chroma_bytes(std::uint32_t width, std::uint32_t height) {
 
 bool encode_nv12_host(const std::uint8_t* luma, const std::uint8_t* chroma, std::uint32_t width,
                       std::uint32_t height, float distance, std::int32_t device_ordinal,
-                      std::vector<std::uint8_t>& out, std::vector<StageTiming>* stats) {
+                      std::vector<std::uint8_t>& out) {
     const DeviceQuery device{query_device_support(device_ordinal)};
     if (device.support != DeviceSupport::SUPPORTED) {
         return false;
@@ -48,7 +48,7 @@ bool encode_nv12_host(const std::uint8_t* luma, const std::uint8_t* chroma, std:
         out.resize(max_encoded_size(width, height));
         FrameEncoder encoder{device_ordinal, device.arch, default_worker_threads(), 1};
         ok = encoder.submit(d_luma, width, d_chroma, nv12_chroma_row_bytes(width), nullptr, width,
-                            height, distance, out.data(), out.size(), stats);
+                            height, distance, out.data(), out.size());
         if (ok) {
             const EncodeResult result{encoder.receive()};
             ok = result.status == EncodeStatus::OK;

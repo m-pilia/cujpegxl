@@ -50,10 +50,6 @@ constexpr std::size_t TEXTURE_PITCH_ALIGNMENT{32};
 // About one wake-up latency of a blocked pool thread.
 constexpr std::chrono::microseconds PLACEMENT_SPIN{20};
 
-double us_since(Clock::time_point start) {
-    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
-}
-
 std::size_t batch_begin(std::size_t num_ac, std::size_t b) {
     return b * num_ac / AC_BATCHES;
 }
@@ -338,8 +334,6 @@ struct Slot {
     std::size_t height{0};
     std::uint8_t* out_file{nullptr};
     std::size_t out_capacity{0};
-    std::vector<StageTiming>* stats{nullptr};
-    Clock::time_point entropy_start{};
     bool copies_issued{false};
     EncodeResult result{};
 };
@@ -567,7 +561,6 @@ bool FrameEncoder::State::enqueue_frame(Slot& slot, const std::uint8_t* luma,
     slot.textures.emplace(luma_src->data, luma_src->pitch, chroma_src->data, chroma_src->pitch,
                           slot.width, slot.height, slot.stream);
 
-    const Clock::time_point frontend_start{Clock::now()};
     if (!encode_frontend(*slot.textures, slot.width, slot.height, distance, d.coeffs, d.acs,
                          d.adaptive_field, d.field_histogram, d.quant_field, d.calibration,
                          slot.stream) ||
@@ -576,14 +569,6 @@ bool FrameEncoder::State::enqueue_frame(Slot& slot, const std::uint8_t* luma,
                            slot.stream)) {
         return false;
     }
-    if (slot.stats != nullptr) {
-        // Instrumentation-only wait, so that the front end's wall time is its own.
-        if (cudaStreamSynchronize(slot.stream) != cudaSuccess) {
-            return false;
-        }
-        slot.stats->push_back(StageTiming{"frontend", 0, us_since(frontend_start), 0.0});
-    }
-    slot.entropy_start = Clock::now();
 
     // The DC path (DcGroup histograms, prefix codes and sections) runs on its own
     // stream alongside the AC path.
@@ -764,17 +749,12 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
     const std::size_t num_ac{bitstream::ac_group_count(width, height)};
     const std::size_t num_dc{bitstream::dc_group_count(width, height)};
     const SectionCapacities caps{section_capacities(width, height)};
-    StageTiming entropy{"entropy", 0, 0.0, 0.0};
-    StageTiming assembly{"assembly", 0, 0.0, 0.0};
 
     if (cudaEventSynchronize(slot.layout_copied) != cudaSuccess) {
         // The slot may be reused only once the copy thread is done with it.
         await_copies(slot, frame);
         return ENCODE_FAILED;
     }
-    entropy.gpu_us =
-        std::chrono::duration<double, std::micro>(Clock::now() - slot.entropy_start).count();
-    const Clock::time_point entropy_cpu_start{Clock::now()};
     const QuantCalibration& calibration{*slot.calibration.data()};
     const std::vector<std::uint8_t> dc_global{bitstream::build_dc_global(
         bitstream::QuantParams{calibration.global_scale, calibration.quant_dc})};
@@ -898,8 +878,6 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
             while (coders_done.load(std::memory_order_acquire) != num_threads) {
                 std::this_thread::yield();
             }
-            entropy.cpu_us = us_since(entropy_cpu_start);
-            const Clock::time_point assembly_start{Clock::now()};
             if (!dc_ok || cudaEventSynchronize(slot.dc_body_copied) != cudaSuccess) {
                 set_placement(Placement::SKIP);
                 return;
@@ -937,7 +915,6 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
                 offset += coded[g].size_bytes();
             }
             result = EncodeResult{EncodeStatus::OK, file_size};
-            assembly.cpu_us = us_since(assembly_start);
             set_placement(Placement::PLACE);
         }
         if (placement.load(std::memory_order_acquire) == Placement::PLACE) {
@@ -948,10 +925,6 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
         }
     });
 
-    if (slot.stats != nullptr) {
-        slot.stats->push_back(entropy);
-        slot.stats->push_back(assembly);
-    }
     return result;
 }
 
@@ -975,8 +948,7 @@ std::size_t FrameEncoder::in_flight() const {
 bool FrameEncoder::submit(const std::uint8_t* luma, std::size_t luma_pitch,
                           const std::uint8_t* chroma, std::size_t chroma_pitch,
                           cudaStream_t input_stream, std::size_t width, std::size_t height,
-                          float distance, std::uint8_t* out_file, std::size_t out_capacity,
-                          std::vector<StageTiming>* stats) {
+                          float distance, std::uint8_t* out_file, std::size_t out_capacity) {
     assert(in_flight() < pipeline_depth());
     State& s{*state_};
     if (bitstream::ac_group_count(width, height) <= 1) {
@@ -993,7 +965,6 @@ bool FrameEncoder::submit(const std::uint8_t* luma, std::size_t luma_pitch,
     slot.height = height;
     slot.out_file = out_file;
     slot.out_capacity = out_capacity;
-    slot.stats = stats;
     if (!s.enqueue_frame(slot, luma, luma_pitch, chroma, chroma_pitch, input_stream, distance)) {
         return false;
     }

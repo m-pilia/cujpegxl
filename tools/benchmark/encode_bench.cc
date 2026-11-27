@@ -23,9 +23,9 @@
 // capture under NVIDIA Nsight Systems (nsys) or Nsight Compute (ncu): it
 // defaults iterations to 1, emits an NVTX range around every encode (also
 // emitted in the default mode, since NVTX is zero-cost when no profiler is
-// attached), and prints the per-stage StageTiming breakdown for the final
-// iteration. Profiling support for nvJPEG is intentionally omitted: nvJPEG is a
-// fixed vendor baseline and not an optimization target for this project.
+// attached), and prints the nsys and ncu capture commands. Profiling support
+// for nvJPEG is intentionally omitted: nvJPEG is a fixed vendor baseline and
+// not an optimization target for this project.
 
 #include <algorithm>
 #include <cerrno>
@@ -75,7 +75,7 @@ constexpr const char* USAGE =
     "  --profile                   cujpegxl only: defaults iterations to 1 (unless\n"
     "                              --iterations is given explicitly), wraps each\n"
     "                              encode in an NVTX range for nsys/ncu capture, and\n"
-    "                              prints the per-stage StageTiming breakdown.\n"
+    "                              prints the capture commands.\n"
     "  -h, --help                  Show this help.\n";
 
 struct Args {
@@ -344,7 +344,6 @@ int run(int argc, char** argv) {
     times_us.reserve(static_cast<std::size_t>(args.iterations));
     std::vector<double> latencies_us{};
     double window_cpu_us{0.0};
-    std::vector<cujpegxl::StageTiming> cujpegxl_stages{};
     if (args.codec == "cujpegxl") {
         const std::size_t depth{args.pipeline_depth};
         const cujpegxl::DeviceQuery device{cujpegxl::query_device_support(args.device)};
@@ -353,10 +352,9 @@ int run(int argc, char** argv) {
         }
         cujpegxl::FrameEncoder encoder{args.device, device.arch, cujpegxl::default_worker_threads(),
                                        depth};
-        // Per slot of frames in flight: output buffer, stage timings, NVTX range.
+        // Per slot of frames in flight: output buffer, NVTX range.
         std::vector<std::vector<std::uint8_t>> outputs(
             depth, std::vector<std::uint8_t>(cujpegxl::max_encoded_size(args.width, args.height)));
-        std::vector<std::vector<cujpegxl::StageTiming>> stages(depth);
         std::vector<nvtxRangeId_t> ranges(depth);
         const std::size_t num_frames{static_cast<std::size_t>(args.warmup + args.iterations)};
         std::vector<std::chrono::steady_clock::time_point> submitted(num_frames);
@@ -387,7 +385,6 @@ int run(int argc, char** argv) {
                 window_start_cpu_us = process_cpu_us();
             }
             if (f + 1 == num_frames) {
-                cujpegxl_stages = stages[f % depth];
                 window_cpu_us = process_cpu_us() - window_start_cpu_us;
             }
             last_completion = now;
@@ -400,13 +397,11 @@ int run(int argc, char** argv) {
                 receive_one();
             }
             const BenchImage& img{images[f % images.size()]};
-            stages[f % depth].clear();
             submitted[f] = std::chrono::steady_clock::now();
             ranges[f % depth] = nvtxRangeStartA("cujpegxl_encode");
             if (!encoder.submit(img.d_luma, args.width, img.d_chroma, args.width, nullptr,
                                 args.width, args.height, args.distance, outputs[f % depth].data(),
-                                outputs[f % depth].size(),
-                                args.profile ? &stages[f % depth] : nullptr)) {
+                                outputs[f % depth].size())) {
                 die("cujpegxl submit failed");
             }
         }
@@ -457,12 +452,7 @@ int run(int argc, char** argv) {
                     window_cpu_us / static_cast<double>(latencies_us.size()));
     }
 
-    if (args.profile && args.codec == "cujpegxl" && !cujpegxl_stages.empty()) {
-        std::printf("\ncujpegxl per-stage timings (last iteration):\n");
-        for (const cujpegxl::StageTiming& s : cujpegxl_stages) {
-            std::printf("  %-10s gpu=%9.0f us  cpu=%7.0f us  bytes=%zu\n", s.name, s.gpu_us,
-                        s.cpu_us, s.bytes_moved);
-        }
+    if (args.profile) {
         std::printf("\nCapture a detailed profile with:\n");
         std::printf(
             "  nsys profile --trace=cuda,nvtx --stats=true ./encode_bench --codec=cujpegxl "

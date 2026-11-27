@@ -13,7 +13,6 @@ class PyCujpegxlTest(unittest.TestCase):
 
     def test_encode_api_is_exposed(self):
         self.assertTrue(callable(pycujpegxl.encode))
-        self.assertTrue(callable(pycujpegxl.encode_with_stats))
 
 
 if __name__ == "__main__":

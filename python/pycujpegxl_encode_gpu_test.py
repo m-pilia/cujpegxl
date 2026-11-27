@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 # Requires a physical CUDA device; tagged "gpu"/"manual" and excluded from the
-# CPU-only CI. Exercises the Python encode wrapper (host NumPy NV12 upload), the
-# determinism runner wired around the encoder, and the per-stage timing stats.
+# CPU-only CI. Exercises the Python encode wrapper (host NumPy NV12 upload) and
+# the determinism runner wired around the encoder.
 
 import unittest
 
@@ -57,14 +57,6 @@ class PyCujpegxlEncodeTest(unittest.TestCase):
         b = dr.RunArtifact(data=pycujpegxl.encode(self.nv12, WIDTH, HEIGHT))
         result = dr.compare(a, b)
         self.assertTrue(result.identical, msg=f"first diff at {result.first_diff_offset}")
-
-    def test_encode_with_stats_returns_stage_timings(self):
-        _, stages = pycujpegxl.encode_with_stats(self.nv12, WIDTH, HEIGHT)
-        self.assertEqual([s["name"] for s in stages], ["frontend", "entropy", "assembly"])
-        for stage in stages:
-            self.assertGreaterEqual(stage["bytes_moved"], 0)
-            self.assertGreaterEqual(stage["gpu_us"], 0.0)
-            self.assertGreaterEqual(stage["cpu_us"], 0.0)
 
 
 if __name__ == "__main__":
