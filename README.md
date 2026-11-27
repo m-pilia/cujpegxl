@@ -32,7 +32,49 @@ The results above can be reproduced with the 100-image subset of `//eval_dataset
 
 ## Usage
 
-See examples for usage in Bazel ([examples/bazel_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/bazel_consumer)) and CMake ([examples/cmake_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/cmake_consumer)) projects.
+The project exposes a versioned C API/ABI in `cujpegxl/cujpegxl.h`.
+
+```c
+#include "cujpegxl/cujpegxl.h"
+
+cujpegxl_config config = {.width = 3840, .height = 2160, .distance = 1.0f};
+
+size_t capacity;
+cujpegxl_max_output_size(&config, &capacity);
+cujpegxl_output outputs[2] = {
+    {.data = malloc(capacity), .capacity = capacity},
+    {.data = malloc(capacity), .capacity = capacity},
+};
+
+/* Up to 2 frames in flight on device 0. */
+cujpegxl_encoder* encoder;
+cujpegxl_encoder_create(&config, 0, 2, &encoder);
+
+cujpegxl_output* encoded;
+for (int frame = 0; frame < frame_count; ++frame) {
+    if (frame >= 2) {
+        /* Waits for the oldest frame and frees its output for reuse. */
+        cujpegxl_encoder_receive(encoder, &encoded);
+        fwrite(encoded->data, 1, encoded->size, file);
+    }
+    /* Device pointers to the frame's NV12 planes, e.g. from a decoder or camera. */
+    cujpegxl_nv12_input input = {
+        .luma = d_luma[frame], .chroma = d_chroma[frame],
+        .luma_pitch = luma_pitch, .chroma_pitch = chroma_pitch,
+        .stream = stream, /* the stream the planes were written on */
+    };
+    cujpegxl_encoder_submit(encoder, &input, &outputs[frame % 2]);
+}
+while (cujpegxl_encoder_receive(encoder, &encoded) == CUJPEGXL_OK) {
+    fwrite(encoded->data, 1, encoded->size, file);
+}
+
+cujpegxl_encoder_destroy(encoder);
+```
+
+See [examples/api_usage](https://github.com/m-pilia/cujpegxl/tree/master/examples/api_usage) for an API usage example.
+
+See examples for integration in Bazel ([examples/bazel_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/bazel_consumer)) and CMake ([examples/cmake_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/cmake_consumer)) projects.
 
 Python bindings are provided in [//python:pycujpegxl](https://github.com/m-pilia/cujpegxl/blob/master/python/BUILD.bazel). Currently they take host buffers as input and are meant primarily for evaluation, not for high-performance applications.
 
