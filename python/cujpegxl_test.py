@@ -16,6 +16,11 @@ class CujpegxlTest(unittest.TestCase):
                      "in_flight", "__enter__", "__exit__"):
             self.assertTrue(hasattr(cujpegxl.Encoder, name), name)
 
+    def test_encode_rejects_planes_without_a_frame_size(self):
+        for planes in ((), (memoryview(bytes(1024)),)):
+            with self.subTest(planes=len(planes)), self.assertRaises(ValueError):
+                cujpegxl.encode(*planes)
+
 
 if __name__ == "__main__":
     unittest.main()

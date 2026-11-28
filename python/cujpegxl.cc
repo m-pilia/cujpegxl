@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -35,6 +36,10 @@ constexpr std::size_t MAX_PLANE_NDIM{3};
 
 // DLPack reserves stream 0; 1 is the legacy default stream, as in CUDA.
 constexpr std::uintptr_t DLPACK_LEGACY_DEFAULT_STREAM{1};
+
+std::uintptr_t dlpack_stream_of(std::uintptr_t stream_handle) {
+    return stream_handle != 0 ? stream_handle : DLPACK_LEGACY_DEFAULT_STREAM;
+}
 
 [[noreturn]] void raise_status(cujpegxl_status status, const char* operation) {
     const std::string message{std::string{operation} + ": " + cujpegxl_status_string(status)};
@@ -164,6 +169,23 @@ std::vector<PlaneSpec> plane_specs(cujpegxl_format format, std::int64_t width,
     throw std::invalid_argument("unknown format");
 }
 
+// The width and height of a `format` frame whose first plane is `view`. An odd
+// width has the UYVY and YUYV planes of the next even one, which is returned.
+std::pair<std::uint32_t, std::uint32_t> frame_size(const ArrayView& view, cujpegxl_format format) {
+    if (view.ndim < 2) {
+        throw std::invalid_argument("the first plane must have at least 2 dimensions");
+    }
+    const bool packed_pairs{(format == CUJPEGXL_FORMAT_UYVY || format == CUJPEGXL_FORMAT_YUYV) &&
+                            view.ndim == 2};
+    const std::int64_t width{packed_pairs ? view.shape[1] / 2 : view.shape[1]};
+    const std::int64_t height{view.shape[0]};
+    constexpr std::int64_t MAX_EXTENT{std::numeric_limits<std::uint32_t>::max()};
+    if (std::min(width, height) < 0 || std::max(width, height) > MAX_EXTENT) {
+        throw std::invalid_argument("the first plane has an invalid shape");
+    }
+    return {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
+}
+
 // The input settings of a frame other than its planes.
 struct FrameSettings {
     cujpegxl_format format;
@@ -192,6 +214,114 @@ struct Plane {
     std::size_t row_bytes{0};
     std::size_t rows{0};
 };
+
+nb::object dlpack_capsule(nb::handle source, std::uintptr_t stream) {
+    const nb::object dlpack{source.attr("__dlpack__")};
+    try {
+        return dlpack("stream"_a = stream, "max_version"_a = nb::make_tuple(1, 1));
+    } catch (const nb::python_error& error) {
+        // Producers predating DLPack 1.0 reject max_version.
+        if (!error.matches(PyExc_TypeError) && !error.matches(PyExc_BufferError)) {
+            throw;
+        }
+    }
+    return dlpack("stream"_a = stream);
+}
+
+nb::ndarray<const std::uint8_t> import_tensor(nb::handle source, const char* name) {
+    nb::ndarray<const std::uint8_t> tensor{};
+    if (!nb::try_cast(source, tensor, false)) {
+        throw std::invalid_argument(std::string{name} + " must be a uint8 array");
+    }
+    return tensor;
+}
+
+void import_cuda_array_interface(nb::handle source, const char* name, std::int32_t device,
+                                 Plane& plane) {
+    const nb::dict interface{nb::cast<nb::dict>(source.attr("__cuda_array_interface__"))};
+    if (nb::cast<std::string>(interface["typestr"]) != "|u1") {
+        throw std::invalid_argument(std::string{name} + " must be a uint8 array");
+    }
+    if (interface.contains("mask") && !interface["mask"].is_none()) {
+        throw std::invalid_argument(std::string{name} + " must not be masked");
+    }
+    const nb::tuple shape{nb::cast<nb::tuple>(interface["shape"])};
+    ArrayView& view{plane.view};
+    view.data = reinterpret_cast<const std::uint8_t*>(
+        nb::cast<std::uintptr_t>(nb::cast<nb::tuple>(interface["data"])[0]));
+    view.ndim = shape.size();
+    const std::size_t ndim{std::min(view.ndim, MAX_PLANE_NDIM)};
+    for (std::size_t i{0}; i < ndim; ++i) {
+        view.shape[i] = nb::cast<std::int64_t>(shape[i]);
+    }
+    if (!interface.contains("strides") || interface["strides"].is_none()) {
+        std::int64_t stride{1};
+        for (std::size_t i{ndim}; i > 0; --i) {
+            view.strides[i - 1] = stride;
+            stride *= view.shape[i - 1];
+        }
+    } else {
+        const nb::tuple strides{nb::cast<nb::tuple>(interface["strides"])};
+        for (std::size_t i{0}; i < std::min(ndim, strides.size()); ++i) {
+            view.strides[i] = nb::cast<std::int64_t>(strides[i]);
+        }
+    }
+    if (nb::cast<std::int64_t>(interface["version"]) >= 3 && interface.contains("stream") &&
+        !interface["stream"].is_none()) {
+        plane.producer_stream =
+            reinterpret_cast<cudaStream_t>(nb::cast<std::uintptr_t>(interface["stream"]));
+    }
+    cudaPointerAttributes attributes{};
+    const bool device_memory{
+        cudaPointerGetAttributes(&attributes, view.data) == cudaSuccess &&
+        (attributes.type == cudaMemoryTypeDevice || attributes.type == cudaMemoryTypeManaged)};
+    cudaGetLastError();
+    if (!device_memory || attributes.device != device) {
+        throw std::invalid_argument(std::string{name} + " is not memory of device " +
+                                    std::to_string(device));
+    }
+    plane.on_device = true;
+}
+
+Plane import_array(nb::handle source, const char* name, std::int32_t device,
+                   std::uintptr_t dlpack_stream) {
+    Plane plane{HeldPlane{nb::borrow(source), {}}, {}, false, std::nullopt, 0, 0, 0};
+    if (nb::hasattr(source, "__dlpack__")) {
+        const auto [device_type, device_id]{
+            nb::cast<std::pair<std::int32_t, std::int32_t>>(source.attr("__dlpack_device__")())};
+        if (device_type == nb::device::cuda::value ||
+            device_type == nb::device::cuda_managed::value) {
+            if (device_id != device) {
+                throw std::invalid_argument(std::string{name} + " is on device " +
+                                            std::to_string(device_id) + ", the encoder on device " +
+                                            std::to_string(device));
+            }
+            // nanobind would call __dlpack__ without the stream to order
+            // the producer's work before.
+            plane.held.tensor = import_tensor(dlpack_capsule(source, dlpack_stream), name);
+            plane.on_device = true;
+        } else if (device_type == nb::device::cpu::value ||
+                   device_type == nb::device::cuda_host::value) {
+            plane.held.tensor = import_tensor(source, name);
+        } else {
+            throw std::invalid_argument(std::string{name} +
+                                        " is on unsupported DLPack device type " +
+                                        std::to_string(device_type));
+        }
+        plane.view = view_of(plane.held.tensor);
+    } else if (nb::hasattr(source, "__cuda_array_interface__")) {
+        import_cuda_array_interface(source, name, device, plane);
+    } else if (PyObject_CheckBuffer(source.ptr()) != 0) {
+        plane.held.tensor = import_tensor(source, name);
+        plane.view = view_of(plane.held.tensor);
+    } else {
+        throw nb::type_error((std::string{name} +
+                              " must support DLPack, __cuda_array_interface__ or the buffer "
+                              "protocol")
+                                 .c_str());
+    }
+    return plane;
+}
 
 struct UploadBuffer {
     DeviceBuffer data;
@@ -326,8 +456,7 @@ private:
                                         " plane(s), got " + std::to_string(sources.size()));
         }
         const std::uintptr_t stream_handle{settings.stream.value_or(0)};
-        const std::uintptr_t dlpack_stream{stream_handle != 0 ? stream_handle
-                                                              : DLPACK_LEGACY_DEFAULT_STREAM};
+        const std::uintptr_t dlpack_stream{dlpack_stream_of(stream_handle)};
         // Importing calls into the producers and the runtime, which may make a
         // context current.
         const cujpegxl::CallerContextGuard context_guard{};
@@ -391,7 +520,7 @@ private:
 
     // `source` imported as a plane of `spec`.
     Plane import_plane(nb::handle source, const PlaneSpec& spec, std::uintptr_t dlpack_stream) {
-        Plane plane{import_array(source, spec.name, dlpack_stream)};
+        Plane plane{import_array(source, spec.name, device_, dlpack_stream)};
         for (const Shape& shape : spec.shapes) {
             const std::optional<std::size_t> pitch{row_pitch(plane.view, shape)};
             if (pitch) {
@@ -407,112 +536,6 @@ private:
         }
         throw std::invalid_argument(std::string{spec.name} + " must have shape " + shapes +
                                     " and contiguous rows");
-    }
-
-    Plane import_array(nb::handle source, const char* name, std::uintptr_t dlpack_stream) {
-        Plane plane{HeldPlane{nb::borrow(source), {}}, {}, false, std::nullopt, 0, 0, 0};
-        if (nb::hasattr(source, "__dlpack__")) {
-            const auto [device_type, device_id]{nb::cast<std::pair<std::int32_t, std::int32_t>>(
-                source.attr("__dlpack_device__")())};
-            if (device_type == nb::device::cuda::value ||
-                device_type == nb::device::cuda_managed::value) {
-                if (device_id != device_) {
-                    throw std::invalid_argument(
-                        std::string{name} + " is on device " + std::to_string(device_id) +
-                        ", the encoder on device " + std::to_string(device_));
-                }
-                // nanobind would call __dlpack__ without the stream to order
-                // the producer's work before.
-                plane.held.tensor = import_tensor(dlpack_capsule(source, dlpack_stream), name);
-                plane.on_device = true;
-            } else if (device_type == nb::device::cpu::value ||
-                       device_type == nb::device::cuda_host::value) {
-                plane.held.tensor = import_tensor(source, name);
-            } else {
-                throw std::invalid_argument(std::string{name} +
-                                            " is on unsupported DLPack device type " +
-                                            std::to_string(device_type));
-            }
-            plane.view = view_of(plane.held.tensor);
-        } else if (nb::hasattr(source, "__cuda_array_interface__")) {
-            import_cuda_array_interface(source, name, plane);
-        } else if (PyObject_CheckBuffer(source.ptr()) != 0) {
-            plane.held.tensor = import_tensor(source, name);
-            plane.view = view_of(plane.held.tensor);
-        } else {
-            throw nb::type_error((std::string{name} +
-                                  " must support DLPack, __cuda_array_interface__ or the buffer "
-                                  "protocol")
-                                     .c_str());
-        }
-        return plane;
-    }
-
-    static nb::object dlpack_capsule(nb::handle source, std::uintptr_t stream) {
-        const nb::object dlpack{source.attr("__dlpack__")};
-        try {
-            return dlpack("stream"_a = stream, "max_version"_a = nb::make_tuple(1, 1));
-        } catch (const nb::python_error& error) {
-            // Producers predating DLPack 1.0 reject max_version.
-            if (!error.matches(PyExc_TypeError) && !error.matches(PyExc_BufferError)) {
-                throw;
-            }
-        }
-        return dlpack("stream"_a = stream);
-    }
-
-    static nb::ndarray<const std::uint8_t> import_tensor(nb::handle source, const char* name) {
-        nb::ndarray<const std::uint8_t> tensor{};
-        if (!nb::try_cast(source, tensor, false)) {
-            throw std::invalid_argument(std::string{name} + " must be a uint8 array");
-        }
-        return tensor;
-    }
-
-    void import_cuda_array_interface(nb::handle source, const char* name, Plane& plane) {
-        const nb::dict interface{nb::cast<nb::dict>(source.attr("__cuda_array_interface__"))};
-        if (nb::cast<std::string>(interface["typestr"]) != "|u1") {
-            throw std::invalid_argument(std::string{name} + " must be a uint8 array");
-        }
-        if (interface.contains("mask") && !interface["mask"].is_none()) {
-            throw std::invalid_argument(std::string{name} + " must not be masked");
-        }
-        const nb::tuple shape{nb::cast<nb::tuple>(interface["shape"])};
-        ArrayView& view{plane.view};
-        view.data = reinterpret_cast<const std::uint8_t*>(
-            nb::cast<std::uintptr_t>(nb::cast<nb::tuple>(interface["data"])[0]));
-        view.ndim = shape.size();
-        const std::size_t ndim{std::min(view.ndim, MAX_PLANE_NDIM)};
-        for (std::size_t i{0}; i < ndim; ++i) {
-            view.shape[i] = nb::cast<std::int64_t>(shape[i]);
-        }
-        if (!interface.contains("strides") || interface["strides"].is_none()) {
-            std::int64_t stride{1};
-            for (std::size_t i{ndim}; i > 0; --i) {
-                view.strides[i - 1] = stride;
-                stride *= view.shape[i - 1];
-            }
-        } else {
-            const nb::tuple strides{nb::cast<nb::tuple>(interface["strides"])};
-            for (std::size_t i{0}; i < std::min(ndim, strides.size()); ++i) {
-                view.strides[i] = nb::cast<std::int64_t>(strides[i]);
-            }
-        }
-        if (nb::cast<std::int64_t>(interface["version"]) >= 3 && interface.contains("stream") &&
-            !interface["stream"].is_none()) {
-            plane.producer_stream =
-                reinterpret_cast<cudaStream_t>(nb::cast<std::uintptr_t>(interface["stream"]));
-        }
-        cudaPointerAttributes attributes{};
-        const bool device_memory{
-            cudaPointerGetAttributes(&attributes, view.data) == cudaSuccess &&
-            (attributes.type == cudaMemoryTypeDevice || attributes.type == cudaMemoryTypeManaged)};
-        cudaGetLastError();
-        if (!device_memory || attributes.device != device_) {
-            throw std::invalid_argument(std::string{name} + " is not memory of device " +
-                                        std::to_string(device_));
-        }
-        plane.on_device = true;
     }
 
     // Runs without the GIL.
@@ -584,6 +607,26 @@ private:
     CudaEvent producer_event_;
     bool busy_{false};
 };
+
+nb::bytes encode(const nb::args& planes, float distance, cujpegxl_format format,
+                 cujpegxl_ycbcr_matrix matrix, cujpegxl_ycbcr_range range,
+                 cujpegxl_chroma_siting siting, std::int32_t device,
+                 std::optional<std::uintptr_t> stream) {
+    if (planes.size() == 0) {
+        throw std::invalid_argument("encode: no planes");
+    }
+    std::pair<std::uint32_t, std::uint32_t> size{};
+    {
+        // Importing calls into the producers and the runtime, which may make a
+        // context current.
+        const cujpegxl::CallerContextGuard context_guard{};
+        const Plane first{import_array(planes[0], plane_specs(format, 0, 0)[0].name, device,
+                                       dlpack_stream_of(stream.value_or(0)))};
+        size = frame_size(first.view, format);
+    }
+    Encoder encoder{size.first, size.second, distance, device, 1};
+    return encoder.encode(planes, format, matrix, range, siting, stream, std::nullopt);
+}
 
 }  // namespace
 
@@ -660,4 +703,13 @@ received. RuntimeError if `pipeline_depth` frames are in flight.)")
              "Waits for the frames in flight and releases the encoder; idempotent.")
         .def("__enter__", &Encoder::enter, nb::rv_policy::reference)
         .def("__exit__", [](Encoder& encoder, const nb::args&) { encoder.close(); });
+
+    m.def("encode", &encode, "planes"_a, "distance"_a = 1.0f, "format"_a = CUJPEGXL_FORMAT_NV12,
+          "matrix"_a = CUJPEGXL_YCBCR_MATRIX_BT709, "range"_a = CUJPEGXL_YCBCR_RANGE_FULL,
+          "siting"_a = CUJPEGXL_CHROMA_SITING_CENTER, "device"_a = 0, "stream"_a = nb::none(),
+          R"(Encodes a frame on a new encoder of `device` and returns its .jxl file.
+
+The frame size is that of the planes, laid out as described in `Encoder`; a
+UYVY or YUYV frame is taken to have an even width. The other arguments are as
+in `Encoder.submit`.)");
 }

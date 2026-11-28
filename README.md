@@ -108,6 +108,14 @@ with cujpegxl.Encoder(3840, 2160, distance=1.0, pipeline_depth=2) as encoder:
         file.write(encoder.receive())
 ```
 
+The pipelined asynchronous approach above is suited for applications where performance matters. As a convenience for a single image, if performance is not crucial, `cujpegxl.encode` creates an encoder of the image's size and returns the output synchronously.
+
+```python
+import cujpegxl
+
+jxl = cujpegxl.encode(rgb, distance=1.0, format=cujpegxl.Format.RGB8)
+```
+
 ## Supported architectures
 
 cujpegxl can be built for a broad range of GPUs, targeting both x86_64 and aarch64. However, performance is currently not fine-tuned for all individual architectures, with focus being primarily on Tegra, and architecture-specific optimizations for different GPU families will be progressively expanded.

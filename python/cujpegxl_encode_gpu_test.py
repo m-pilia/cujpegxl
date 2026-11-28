@@ -431,5 +431,40 @@ class EncodeTest(unittest.TestCase):
             raise KeyError
 
 
+class ModuleEncodeTest(unittest.TestCase):
+    def test_frame_size_is_taken_from_the_planes(self):
+        packed = (cujpegxl.Format.UYVY, cujpegxl.Format.YUYV)
+        for width, height in (EVEN, ODD):
+            for name, (fmt, planes) in frames(width, height).items():
+                # An odd width has the UYVY and YUYV planes of the next even one.
+                encoded_width = width + width % 2 if fmt in packed else width
+                with cujpegxl.Encoder(encoded_width, height, distance=2.0) as encoder:
+                    expected = encoder.encode(*planes, format=fmt)
+                cases = {
+                    "host": planes,
+                    "DLPack device": [dlpack(p) for p in planes],
+                    "CAI device": [cai(p) for p in planes],
+                }
+                if fmt in packed:
+                    cases["3-D host"] = [planes[0].reshape(height, -1, 2)]
+                for case, inputs in cases.items():
+                    with self.subTest(size=(width, height), format=name, input=case):
+                        self.assertEqual(cujpegxl.encode(*inputs, distance=2.0, format=fmt),
+                                         expected)
+
+    def test_planes_are_read_after_the_stream_work(self):
+        luma, chroma = synthetic_nv12(*EVEN)
+        stream = da.Stream()
+        expected = cujpegxl.encode(luma, chroma)
+        actual = cujpegxl.encode(dlpack(luma, stream=stream, delay_ms=200),
+                                 dlpack(chroma, stream=stream), stream=stream.handle)
+        self.assertEqual(actual, expected)
+
+    def test_rejects_planes_not_matching_the_first_one(self):
+        luma, chroma = synthetic_nv12(*ODD)
+        with self.assertRaises(ValueError):
+            cujpegxl.encode(luma, chroma[:-1])
+
+
 if __name__ == "__main__":
     unittest.main()
