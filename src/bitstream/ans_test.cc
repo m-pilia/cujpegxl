@@ -94,15 +94,28 @@ void check_decodes(const std::vector<std::uint32_t>& histogram) {
 
 TEST(Ans, EmptyHistogram) {
     check_decodes({0});
+    check_decodes({0, 0, 0, 0});
 }
 
 TEST(Ans, SingleSymbol) {
     check_decodes({0, 0, 0, 12345});
+    for (const std::uint32_t count : {1u, 1000u, 25000000u}) {
+        std::vector<std::uint32_t> h(64, 0);
+        h[63] = count;
+        check_decodes(h);
+    }
 }
 
 TEST(Ans, TwoSymbols) {
     check_decodes({7, 0, 1000});
     check_decodes({1, 1});
+    check_decodes({1, 25000000});
+    check_decodes({25000000, 0, 0, 1});
+}
+
+TEST(Ans, CountsAboveInt32Max) {
+    check_decodes({0xFFFFFFFFu, 1});
+    check_decodes({0xFFFFFFFFu, 0x80000000u, 3});
 }
 
 TEST(Ans, FlatHistogram) {

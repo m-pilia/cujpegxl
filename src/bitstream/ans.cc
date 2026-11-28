@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
-#include <limits>
 
 #include "bit_sink.h"
 
@@ -133,35 +132,49 @@ struct Normalized {
     std::array<std::int32_t, MAX_SYMBOLS_FOR_SMALL_CODE> symbols{};
 };
 
-bool normalize_counts(Counts& counts, std::int32_t length, std::uint32_t shift, Normalized& out) {
-    std::uint64_t total{0};
+// The symbols' fractional shares of the table, which do not depend on the
+// shift (computed for two or more symbols only).
+struct Targets {
+    std::array<float, ANS_MAX_ALPHABET_SIZE> values{};
     std::int32_t max_symbol{0};
-    std::int32_t symbol_count{0};
-    for (std::int32_t n{0}; n < length; ++n) {
-        total += static_cast<std::uint64_t>(counts[n]);
-        if (counts[n] > 0) {
-            if (symbol_count < MAX_SYMBOLS_FOR_SMALL_CODE) {
-                out.symbols[symbol_count] = n;
+    Normalized norm{};
+};
+
+Targets compute_targets(const std::uint32_t* histogram, std::int32_t alphabet_size) {
+    Targets targets{};
+    std::uint64_t total{0};
+    for (std::int32_t n{0}; n < alphabet_size; ++n) {
+        total += histogram[n];
+        if (histogram[n] > 0) {
+            if (targets.norm.num_symbols < MAX_SYMBOLS_FOR_SMALL_CODE) {
+                targets.norm.symbols[targets.norm.num_symbols] = n;
             }
-            ++symbol_count;
-            max_symbol = n + 1;
+            ++targets.norm.num_symbols;
+            targets.max_symbol = n + 1;
         }
     }
-    out.num_symbols = symbol_count;
-    if (symbol_count == 0) {
+    if (targets.norm.num_symbols >= 2) {
+        const float scale{static_cast<float>(TABLE_SIZE) / static_cast<float>(total)};
+        for (std::int32_t n{0}; n < targets.max_symbol; ++n) {
+            targets.values[n] = scale * static_cast<float>(histogram[n]);
+        }
+    }
+    return targets;
+}
+
+// An empty histogram becomes symbol 0 with the whole table. Every count of a
+// symbol with a nonzero target is written before it is read, and the others are
+// never written, so `counts` can be reused across shifts.
+bool normalize_counts(const Targets& targets, std::uint32_t shift, Counts& counts,
+                      std::int32_t& omit_pos) {
+    if (targets.norm.num_symbols <= 1) {
+        counts[targets.norm.num_symbols == 0 ? 0 : targets.norm.symbols[0]] = TABLE_SIZE;
         return true;
     }
-    if (symbol_count == 1) {
-        counts[out.symbols[0]] = TABLE_SIZE;
-        return true;
-    }
-    const float norm{1.f * static_cast<float>(TABLE_SIZE) / static_cast<float>(total)};
-    std::array<float, ANS_MAX_ALPHABET_SIZE> targets{};
-    for (std::int32_t n{0}; n < max_symbol; ++n) {
-        targets[n] = norm * static_cast<float>(counts[n]);
-    }
-    return rebalance_histogram<false>(targets.data(), max_symbol, shift, out.omit_pos, counts) ||
-           rebalance_histogram<true>(targets.data(), max_symbol, shift, out.omit_pos, counts);
+    return rebalance_histogram<false>(targets.values.data(), targets.max_symbol, shift, omit_pos,
+                                      counts) ||
+           rebalance_histogram<true>(targets.values.data(), targets.max_symbol, shift, omit_pos,
+                                     counts);
 }
 
 template <typename W>
@@ -272,14 +285,27 @@ void encode_flat_histogram(std::int32_t alphabet_size, W& w) {
     store_var_len_uint8(w, static_cast<std::uint32_t>(alphabet_size - 1));
 }
 
+// Indexed by a normalized count, 1..TABLE_SIZE.
+const std::array<float, TABLE_SIZE + 1>& symbol_bits() {
+    static const std::array<float, TABLE_SIZE + 1> bits{[] {
+        std::array<float, TABLE_SIZE + 1> b{};
+        for (std::int32_t count{1}; count <= TABLE_SIZE; ++count) {
+            b[count] = std::max(
+                0.0f, static_cast<float>(ANS_LOG_TAB_SIZE) - fast_log2(static_cast<float>(count)));
+        }
+        return b;
+    }()};
+    return bits;
+}
+
 float estimate_data_bits(const std::uint32_t* histogram, const Counts& counts,
                          std::int32_t length) {
+    const std::array<float, TABLE_SIZE + 1>& bits{symbol_bits()};
     float sum{0.0f};
     for (std::int32_t i{0}; i < length; ++i) {
         if (histogram[i] > 0) {
-            sum += static_cast<float>(histogram[i]) *
-                   std::max(0.0f, static_cast<float>(ANS_LOG_TAB_SIZE) -
-                                      fast_log2(static_cast<float>(counts[i])));
+            assert(counts[i] >= 1 && counts[i] <= TABLE_SIZE);
+            sum += static_cast<float>(histogram[i]) * bits[counts[i]];
         }
     }
     return sum;
@@ -294,38 +320,36 @@ float estimate_data_bits_flat(const std::uint32_t* histogram, std::int32_t lengt
     return total_histogram * flat_bits;
 }
 
-// Method 0 is the flat histogram, method m > 0 the counts at shift m - 1. A
-// shift whose normalization fails is skipped (libjxl aborts the encode).
-float histogram_and_data_cost(const std::uint32_t* histogram, std::int32_t alphabet_size,
-                              std::uint32_t method) {
-    if (method == 0) {
-        return static_cast<float>(ANS_LOG_TAB_SIZE + 2) +
-               estimate_data_bits_flat(histogram, alphabet_size);
-    }
-    const std::uint32_t shift{method - 1};
-    Counts counts{};
-    for (std::int32_t i{0}; i < alphabet_size; ++i) {
-        counts[i] = static_cast<std::int32_t>(histogram[i]);
-    }
-    Normalized norm{};
-    if (!normalize_counts(counts, alphabet_size, shift, norm)) {
-        return std::numeric_limits<float>::max();
-    }
-    CountingBitWriter size{};
-    encode_counts(counts, alphabet_size, norm, shift, size);
-    return static_cast<float>(size.bits_written()) +
-           estimate_data_bits(histogram, counts, alphabet_size);
-}
-
-// kApproximate: the flat histogram and every other shift.
-std::uint32_t best_method(const std::uint32_t* histogram, std::int32_t alphabet_size) {
+// kApproximate: the flat histogram and every other shift. Method 0 is the flat
+// histogram, method m > 0 the counts at shift m - 1, which are left in `counts`
+// and `norm`. A shift whose normalization fails is skipped (libjxl aborts the
+// encode).
+std::uint32_t best_method(const std::uint32_t* histogram, std::int32_t alphabet_size,
+                          Counts& counts, Normalized& norm) {
+    const Targets targets{compute_targets(histogram, alphabet_size)};
     std::uint32_t method{0};
-    float best_cost{histogram_and_data_cost(histogram, alphabet_size, 0)};
+    float best_cost{static_cast<float>(ANS_LOG_TAB_SIZE + 2) +
+                    estimate_data_bits_flat(histogram, alphabet_size)};
+    Counts shift_counts{};
+    Normalized shift_norm{targets.norm};
     for (std::uint32_t shift{0}; shift <= ANS_LOG_TAB_SIZE; shift += 2) {
-        const float cost{histogram_and_data_cost(histogram, alphabet_size, shift + 1)};
+        if (!normalize_counts(targets, shift, shift_counts, shift_norm.omit_pos)) {
+            continue;
+        }
+        CountingBitWriter size{};
+        encode_counts(shift_counts, alphabet_size, shift_norm, shift, size);
+        const float cost{static_cast<float>(size.bits_written()) +
+                         estimate_data_bits(histogram, shift_counts, alphabet_size)};
         if (cost < best_cost) {
             method = shift + 1;
             best_cost = cost;
+            counts = shift_counts;
+            norm = shift_norm;
+        }
+        // A small tree of at most one symbol and its data bits do not depend
+        // on the shift, and a later shift of equal cost never wins.
+        if (targets.norm.num_symbols <= 1) {
+            break;
         }
     }
     return method;
@@ -434,17 +458,9 @@ void write_ans_histogram(BitWriter& w, const std::uint32_t* histogram, std::size
     assert(log_alpha_size >= 5 && log_alpha_size <= 8);
     assert(alphabet_size <= (std::size_t{1} << log_alpha_size));
     const auto length{static_cast<std::int32_t>(alphabet_size)};
-    const std::uint32_t method{best_method(histogram, length)};
-
     Counts counts{};
-    std::uint64_t sum{0};
-    for (std::int32_t i{0}; i < length; ++i) {
-        counts[i] = static_cast<std::int32_t>(histogram[i]);
-        sum += histogram[i];
-    }
-    if (sum == 0) {
-        counts[0] = TABLE_SIZE;
-    }
+    Normalized norm{};
+    const std::uint32_t method{best_method(histogram, length, counts, norm)};
     if (method == 0) {
         // libjxl CreateFlatHistogram: the larger counts first.
         for (std::int32_t i{0}; i < length; ++i) {
@@ -454,10 +470,6 @@ void write_ans_histogram(BitWriter& w, const std::uint32_t* histogram, std::size
         encode_flat_histogram(length, w);
         return;
     }
-    Normalized norm{};
-    const bool normalized{normalize_counts(counts, length, method - 1, norm)};
-    assert(normalized);
-    (void)normalized;
     build_reverse_map(counts, length, log_alpha_size, out);
     encode_counts(counts, length, norm, method - 1, w);
 }
