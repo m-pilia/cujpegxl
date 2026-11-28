@@ -48,6 +48,7 @@ cc_binary(
         ":nvjpeg_encoder",
         "//src:device_support",
         "//src:frame_encoder",
+        "//src:input_format",
         "//src:worker_pool",
     ] + select({
         "//platforms:is_jetson_jp62": ["@cuda//:nvtx_headers"],

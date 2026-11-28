@@ -18,11 +18,11 @@ py_test(
     name = "xyb_conformance_test",
     srcs = ["xyb_conformance_test.py"],
     args = [
-        "$(rootpath //src:nv12_to_xyb_dump)",
+        "$(rootpath //src:xyb_dump)",
         "$(rootpath //tools/oracle:libjxl_oracle)",
     ],
     data = [
-        "//src:nv12_to_xyb_dump",
+        "//src:xyb_dump",
         "//tools/oracle:libjxl_oracle",
     ],
     tags = ["gpu"],

@@ -19,6 +19,8 @@ cc_binary(
         "//src:frame_encoder",
         "//src:frontend_fused",
         "//src:frontend_quantize",
+        "//src:frontend_source",
+        "//src:input_format",
         "//src:prefix_build",
         "//src:quant_consts",
         "//src:vardct_layout",

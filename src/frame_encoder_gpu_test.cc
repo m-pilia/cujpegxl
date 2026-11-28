@@ -20,6 +20,7 @@
 
 #include "device_support.h"
 #include "frame_encoder.h"
+#include "input_format.h"
 
 namespace cujpegxl {
 namespace {
@@ -113,8 +114,12 @@ testing::AssertionResult decode_dims(const std::vector<std::uint8_t>& file, std:
 bool submit(FrameEncoder& encoder, const DeviceNv12& nv12, std::size_t w, std::size_t h,
             float distance, std::vector<std::uint8_t>& file) {
     file.assign(max_encoded_size(w, h), 0);
-    return encoder.submit(nv12.luma, nv12.luma_pitch, nv12.chroma, nv12.chroma_pitch, nullptr, w, h,
-                          distance, file.data(), file.size());
+    const InputImage image{.format = InputFormat::NV12,
+                           .width = w,
+                           .height = h,
+                           .planes = {nv12.luma, nv12.chroma},
+                           .pitches = {nv12.luma_pitch, nv12.chroma_pitch}};
+    return encoder.submit(image, nullptr, nullptr, distance, file.data(), file.size());
 }
 
 std::vector<std::uint8_t> encode(FrameEncoder& encoder, const DeviceNv12& nv12, std::size_t w,

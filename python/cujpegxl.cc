@@ -13,7 +13,6 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -95,21 +94,31 @@ ArrayView view_of(const nb::ndarray<const std::uint8_t>& array) {
     return view;
 }
 
+struct Shape {
+    std::size_t ndim{0};
+    std::array<std::int64_t, MAX_PLANE_NDIM> extents{};
+
+    std::int64_t row_bytes() const {
+        std::int64_t bytes{1};
+        for (std::size_t i{1}; i < ndim; ++i) {
+            bytes *= extents[i];
+        }
+        return bytes;
+    }
+};
+
 // The row pitch of `view` if it has `shape` and contiguous rows of at most
 // that pitch.
-template <std::size_t N>
-std::optional<std::size_t> row_pitch(const ArrayView& view,
-                                     const std::array<std::int64_t, N>& shape) {
-    static_assert(N >= 1 && N <= MAX_PLANE_NDIM);
-    if (view.ndim != N || view.shape[0] != shape[0]) {
+std::optional<std::size_t> row_pitch(const ArrayView& view, const Shape& shape) {
+    if (view.ndim != shape.ndim || view.shape[0] != shape.extents[0]) {
         return std::nullopt;
     }
     std::int64_t row_bytes{1};
-    for (std::size_t i{N - 1}; i > 0; --i) {
-        if (view.shape[i] != shape[i] || view.strides[i] != row_bytes) {
+    for (std::size_t i{shape.ndim - 1}; i > 0; --i) {
+        if (view.shape[i] != shape.extents[i] || view.strides[i] != row_bytes) {
             return std::nullopt;
         }
-        row_bytes *= shape[i];
+        row_bytes *= shape.extents[i];
     }
     if (view.strides[0] < row_bytes) {
         return std::nullopt;
@@ -117,13 +126,53 @@ std::optional<std::size_t> row_pitch(const ArrayView& view,
     return static_cast<std::size_t>(view.strides[0]);
 }
 
-std::string shape_string(std::initializer_list<std::int64_t> shape) {
+std::string shape_string(const Shape& shape) {
     std::string text{"("};
-    for (const std::int64_t extent : shape) {
-        text += (text.size() > 1 ? ", " : "") + std::to_string(extent);
+    for (std::size_t i{0}; i < shape.ndim; ++i) {
+        text += (i > 0 ? ", " : "") + std::to_string(shape.extents[i]);
     }
     return text + ")";
 }
+
+// A plane of a format: the shapes its arrays may have.
+struct PlaneSpec {
+    const char* name;
+    std::vector<Shape> shapes;
+};
+
+// The planes of `format` for a width x height frame, in submit order.
+std::vector<PlaneSpec> plane_specs(cujpegxl_format format, std::int64_t width,
+                                   std::int64_t height) {
+    const std::int64_t pairs{(width + 1) / 2};
+    switch (format) {
+        case CUJPEGXL_FORMAT_NV12:
+        case CUJPEGXL_FORMAT_NV21: {
+            const std::int64_t chroma_rows{(height + 1) / 2};
+            return {{"luma", {{2, {height, width}}}},
+                    {"chroma", {{2, {chroma_rows, 2 * pairs}}, {3, {chroma_rows, pairs, 2}}}}};
+        }
+        case CUJPEGXL_FORMAT_UYVY:
+        case CUJPEGXL_FORMAT_YUYV:
+            return {{"image", {{2, {height, 4 * pairs}}, {3, {height, 2 * pairs, 2}}}}};
+        case CUJPEGXL_FORMAT_RGB8:
+        case CUJPEGXL_FORMAT_BGR8:
+            return {{"image", {{3, {height, width, 3}}}}};
+        case CUJPEGXL_FORMAT_RGBA8:
+        case CUJPEGXL_FORMAT_BGRA8:
+            return {{"image", {{3, {height, width, 4}}}}};
+    }
+    throw std::invalid_argument("unknown format");
+}
+
+// The input settings of a frame other than its planes.
+struct FrameSettings {
+    cujpegxl_format format;
+    cujpegxl_ycbcr_matrix matrix;
+    cujpegxl_ycbcr_range range;
+    cujpegxl_chroma_siting siting;
+    std::optional<std::uintptr_t> stream;
+    std::optional<std::uintptr_t> consumed_event;
+};
 
 // Kept until the frame is received; releasing the tensor lets its producer
 // free the memory.
@@ -144,12 +193,6 @@ struct Plane {
     std::size_t rows{0};
 };
 
-void set_layout(Plane& plane, std::size_t pitch, std::int64_t row_bytes, std::int64_t rows) {
-    plane.pitch = pitch;
-    plane.row_bytes = static_cast<std::size_t>(row_bytes);
-    plane.rows = static_cast<std::size_t>(rows);
-}
-
 struct UploadBuffer {
     DeviceBuffer data;
     std::size_t pitch{0};
@@ -157,13 +200,13 @@ struct UploadBuffer {
     std::size_t rows{0};
 };
 
+constexpr std::size_t MAX_PLANES{2};
+
 struct Slot {
     std::vector<std::uint8_t> file;
     cujpegxl_output output{};
-    UploadBuffer luma_upload;
-    UploadBuffer chroma_upload;
-    HeldPlane luma_input;
-    HeldPlane chroma_input;
+    std::array<UploadBuffer, MAX_PLANES> uploads;
+    std::array<HeldPlane, MAX_PLANES> inputs;
 };
 
 // Detects, rather than serializes, concurrent calls on one encoder. The GIL
@@ -210,10 +253,13 @@ public:
         config_ = config;
     }
 
-    void submit(nb::handle luma, nb::handle chroma, std::optional<std::uintptr_t> stream) {
+    void submit(const nb::args& planes, cujpegxl_format format, cujpegxl_ycbcr_matrix matrix,
+                cujpegxl_ycbcr_range range, cujpegxl_chroma_siting siting,
+                std::optional<std::uintptr_t> stream,
+                std::optional<std::uintptr_t> consumed_event) {
         const BusyGuard busy{busy_};
         ensure_open();
-        submit_frame(luma, chroma, stream);
+        submit_frame(planes, {format, matrix, range, siting, stream, consumed_event});
     }
 
     nb::bytes receive() {
@@ -222,13 +268,16 @@ public:
         return receive_frame();
     }
 
-    nb::bytes encode(nb::handle luma, nb::handle chroma, std::optional<std::uintptr_t> stream) {
+    nb::bytes encode(const nb::args& planes, cujpegxl_format format, cujpegxl_ycbcr_matrix matrix,
+                     cujpegxl_ycbcr_range range, cujpegxl_chroma_siting siting,
+                     std::optional<std::uintptr_t> stream,
+                     std::optional<std::uintptr_t> consumed_event) {
         const BusyGuard busy{busy_};
         ensure_open();
         if (in_flight_ != 0) {
             throw std::runtime_error("encode: frames in flight");
         }
-        submit_frame(luma, chroma, stream);
+        submit_frame(planes, {format, matrix, range, siting, stream, consumed_event});
         return receive_frame();
     }
 
@@ -266,43 +315,27 @@ private:
         }
     }
 
-    void submit_frame(nb::handle luma, nb::handle chroma, std::optional<std::uintptr_t> stream) {
+    void submit_frame(const nb::args& sources, const FrameSettings& settings) {
         if (in_flight_ == slots_.size()) {
             raise_status(CUJPEGXL_PIPELINE_FULL, "submit");
         }
-        const std::uintptr_t stream_handle{stream.value_or(0)};
+        const std::vector<PlaneSpec> specs{
+            plane_specs(settings.format, config_.width, config_.height)};
+        if (sources.size() != specs.size()) {
+            throw std::invalid_argument("the format takes " + std::to_string(specs.size()) +
+                                        " plane(s), got " + std::to_string(sources.size()));
+        }
+        const std::uintptr_t stream_handle{settings.stream.value_or(0)};
         const std::uintptr_t dlpack_stream{stream_handle != 0 ? stream_handle
                                                               : DLPACK_LEGACY_DEFAULT_STREAM};
         // Importing calls into the producers and the runtime, which may make a
         // context current.
         const cujpegxl::CallerContextGuard context_guard{};
 
-        const std::int64_t height{config_.height};
-        const std::int64_t width{config_.width};
-        Plane luma_plane{import_plane(luma, "luma", dlpack_stream)};
-        const std::optional<std::size_t> luma_pitch{
-            row_pitch(luma_plane.view, std::array<std::int64_t, 2>{height, width})};
-        if (!luma_pitch) {
-            throw std::invalid_argument("luma must have shape " + shape_string({height, width}) +
-                                        " and contiguous rows");
+        std::vector<Plane> planes{};
+        for (std::size_t p{0}; p < specs.size(); ++p) {
+            planes.push_back(import_plane(sources[p], specs[p], dlpack_stream));
         }
-        set_layout(luma_plane, *luma_pitch, width, height);
-
-        const std::int64_t chroma_rows{(height + 1) / 2};
-        const std::int64_t chroma_pairs{(width + 1) / 2};
-        Plane chroma_plane{import_plane(chroma, "chroma", dlpack_stream)};
-        std::optional<std::size_t> chroma_pitch{row_pitch(
-            chroma_plane.view, std::array<std::int64_t, 2>{chroma_rows, 2 * chroma_pairs})};
-        if (!chroma_pitch) {
-            chroma_pitch = row_pitch(chroma_plane.view,
-                                     std::array<std::int64_t, 3>{chroma_rows, chroma_pairs, 2});
-        }
-        if (!chroma_pitch) {
-            throw std::invalid_argument(
-                "chroma must have shape " + shape_string({chroma_rows, 2 * chroma_pairs}) + " or " +
-                shape_string({chroma_rows, chroma_pairs, 2}) + " and contiguous rows");
-        }
-        set_layout(chroma_plane, *chroma_pitch, 2 * chroma_pairs, chroma_rows);
 
         Slot& slot{slots_[(oldest_ + in_flight_) % slots_.size()]};
         std::size_t capacity{0};
@@ -314,7 +347,7 @@ private:
         {
             const nb::gil_scoped_release release{};
             try {
-                enqueue_frame(slot, luma_plane, chroma_plane,
+                enqueue_frame(slot, planes, settings,
                               reinterpret_cast<cudaStream_t>(stream_handle));
             } catch (...) {
                 // A failed frame's uploads and device work may still be reading
@@ -324,8 +357,9 @@ private:
                 throw;
             }
         }
-        slot.luma_input = std::move(luma_plane.held);
-        slot.chroma_input = std::move(chroma_plane.held);
+        for (std::size_t p{0}; p < planes.size(); ++p) {
+            slot.inputs[p] = std::move(planes[p].held);
+        }
         ++in_flight_;
     }
 
@@ -350,13 +384,32 @@ private:
         assert(output == &slot.output);
         oldest_ = (oldest_ + 1) % slots_.size();
         --in_flight_;
-        slot.luma_input = HeldPlane{};
-        slot.chroma_input = HeldPlane{};
+        slot.inputs = {};
         check(status, "receive");
         return nb::bytes{output->data, output->size};
     }
 
-    Plane import_plane(nb::handle source, const char* name, std::uintptr_t dlpack_stream) {
+    // `source` imported as a plane of `spec`.
+    Plane import_plane(nb::handle source, const PlaneSpec& spec, std::uintptr_t dlpack_stream) {
+        Plane plane{import_array(source, spec.name, dlpack_stream)};
+        for (const Shape& shape : spec.shapes) {
+            const std::optional<std::size_t> pitch{row_pitch(plane.view, shape)};
+            if (pitch) {
+                plane.pitch = *pitch;
+                plane.row_bytes = static_cast<std::size_t>(shape.row_bytes());
+                plane.rows = static_cast<std::size_t>(shape.extents[0]);
+                return plane;
+            }
+        }
+        std::string shapes{};
+        for (std::size_t i{0}; i < spec.shapes.size(); ++i) {
+            shapes += (i > 0 ? " or " : "") + shape_string(spec.shapes[i]);
+        }
+        throw std::invalid_argument(std::string{spec.name} + " must have shape " + shapes +
+                                    " and contiguous rows");
+    }
+
+    Plane import_array(nb::handle source, const char* name, std::uintptr_t dlpack_stream) {
         Plane plane{HeldPlane{nb::borrow(source), {}}, {}, false, std::nullopt, 0, 0, 0};
         if (nb::hasattr(source, "__dlpack__")) {
             const auto [device_type, device_id]{nb::cast<std::pair<std::int32_t, std::int32_t>>(
@@ -463,11 +516,21 @@ private:
     }
 
     // Runs without the GIL.
-    void enqueue_frame(Slot& slot, const Plane& luma, const Plane& chroma, cudaStream_t stream) {
+    void enqueue_frame(Slot& slot, const std::vector<Plane>& planes, const FrameSettings& settings,
+                       cudaStream_t stream) {
         check_cuda(cudaSetDevice(device_), "submit");
-        const auto [luma_data, luma_pitch]{device_plane(luma, slot.luma_upload, stream)};
-        const auto [chroma_data, chroma_pitch]{device_plane(chroma, slot.chroma_upload, stream)};
-        const cujpegxl_nv12_input input{luma_data, chroma_data, luma_pitch, chroma_pitch, stream};
+        cujpegxl_input input{};
+        input.format = settings.format;
+        input.matrix = settings.matrix;
+        input.range = settings.range;
+        input.siting = settings.siting;
+        input.stream = stream;
+        input.consumed_event = reinterpret_cast<void*>(settings.consumed_event.value_or(0));
+        for (std::size_t p{0}; p < planes.size(); ++p) {
+            const auto [data, pitch]{device_plane(planes[p], slot.uploads[p], stream)};
+            input.planes[p] = data;
+            input.pitches[p] = pitch;
+        }
         check(cujpegxl_encoder_submit(encoder_.get(), &input, &slot.output), "submit");
     }
 
@@ -529,13 +592,38 @@ NB_MODULE(cujpegxl, m) {
     m.attr("API_VERSION") = cujpegxl_api_version();
     m.def("api_version", &cujpegxl_api_version);
 
+    nb::enum_<cujpegxl_format>(m, "Format", "8-bit sRGB input formats, named by byte order.")
+        .value("NV12", CUJPEGXL_FORMAT_NV12)
+        .value("NV21", CUJPEGXL_FORMAT_NV21)
+        .value("UYVY", CUJPEGXL_FORMAT_UYVY)
+        .value("YUYV", CUJPEGXL_FORMAT_YUYV)
+        .value("RGB8", CUJPEGXL_FORMAT_RGB8)
+        .value("BGR8", CUJPEGXL_FORMAT_BGR8)
+        .value("RGBA8", CUJPEGXL_FORMAT_RGBA8)
+        .value("BGRA8", CUJPEGXL_FORMAT_BGRA8);
+    nb::enum_<cujpegxl_ycbcr_matrix>(m, "YcbcrMatrix")
+        .value("BT709", CUJPEGXL_YCBCR_MATRIX_BT709)
+        .value("BT601", CUJPEGXL_YCBCR_MATRIX_BT601);
+    nb::enum_<cujpegxl_ycbcr_range>(m, "YcbcrRange")
+        .value("FULL", CUJPEGXL_YCBCR_RANGE_FULL)
+        .value("LIMITED", CUJPEGXL_YCBCR_RANGE_LIMITED);
+    nb::enum_<cujpegxl_chroma_siting>(m, "ChromaSiting",
+                                      "The horizontal chroma siting of NV12 and NV21.")
+        .value("CENTER", CUJPEGXL_CHROMA_SITING_CENTER)
+        .value("LEFT", CUJPEGXL_CHROMA_SITING_LEFT);
+
     nb::class_<Encoder>(m, "Encoder",
                         R"(A pipeline of up to `pipeline_depth` frames in flight on a CUDA device.
 
-Frames are NV12 (BT.709 full range) images of the configured size, passed as a
-`luma` plane of shape (H, W) and a `chroma` plane of shape ((H+1)//2,
-2*((W+1)//2)) or ((H+1)//2, (W+1)//2, 2), of uint8 with contiguous rows and any
-row stride. A plane is read from device memory, through DLPack or
+Frames are images of the configured size, passed as the planes of their
+`format`, of uint8 with contiguous rows and any row stride:
+- NV12, NV21: a luma plane of shape (H, W) and a chroma plane of shape
+  ((H+1)//2, 2*((W+1)//2)) or ((H+1)//2, (W+1)//2, 2);
+- UYVY, YUYV: one plane of shape (H, 4*((W+1)//2)) or (H, 2*((W+1)//2), 2),
+  whose rows start at multiples of 4 bytes;
+- RGB8, BGR8: one plane of shape (H, W, 3);
+- RGBA8, BGRA8: one plane of shape (H, W, 4), whose fourth byte is ignored.
+A plane is read from device memory, through DLPack or
 __cuda_array_interface__, or copied from host memory, through DLPack or the
 buffer protocol. Inputs are kept alive until their frame is received.
 
@@ -545,17 +633,27 @@ RuntimeError.)")
              "width"_a, "height"_a, "distance"_a = 1.0f, "device"_a = 0, "pipeline_depth"_a = 1)
         .def("configure", &Encoder::configure, "width"_a, "height"_a, "distance"_a,
              "Applies to the frames submitted afterwards.")
-        .def("submit", &Encoder::submit, "luma"_a, "chroma"_a, nb::kw_only(),
-             "stream"_a = nb::none(),
+        .def("submit", &Encoder::submit, "planes"_a, "format"_a = CUJPEGXL_FORMAT_NV12,
+             "matrix"_a = CUJPEGXL_YCBCR_MATRIX_BT709, "range"_a = CUJPEGXL_YCBCR_RANGE_FULL,
+             "siting"_a = CUJPEGXL_CHROMA_SITING_CENTER, "stream"_a = nb::none(),
+             "consumed_event"_a = nb::none(),
              R"(Starts encoding a frame and returns without waiting for it.
 
-`stream` is a raw cudaStream_t of the encoder's device (None for the legacy
-default stream): the planes are read after the work enqueued on it before the
-call. RuntimeError if `pipeline_depth` frames are in flight.)")
+`matrix` and `range` apply to the YCbCr formats, `siting` to NV12 and NV21
+(UYVY and YUYV chroma is co-sited). `stream` is a raw cudaStream_t of the
+encoder's device (None for the legacy default stream): the planes are read
+after the work enqueued on it before the call. `consumed_event`, a raw
+cudaEvent_t of the encoder's device, is recorded right after the encoder's last
+read of the planes (or of their uploaded copies), so device planes may be
+reused once it completes; the inputs are still kept alive until the frame is
+received. RuntimeError if `pipeline_depth` frames are in flight.)")
         .def("receive", &Encoder::receive,
              "Waits for the oldest frame in flight and returns its .jxl file.")
-        .def("encode", &Encoder::encode, "luma"_a, "chroma"_a, nb::kw_only(),
-             "stream"_a = nb::none(), "submit() then receive(), with no other frame in flight.")
+        .def("encode", &Encoder::encode, "planes"_a, "format"_a = CUJPEGXL_FORMAT_NV12,
+             "matrix"_a = CUJPEGXL_YCBCR_MATRIX_BT709, "range"_a = CUJPEGXL_YCBCR_RANGE_FULL,
+             "siting"_a = CUJPEGXL_CHROMA_SITING_CENTER, "stream"_a = nb::none(),
+             "consumed_event"_a = nb::none(),
+             "submit() then receive(), with no other frame in flight.")
         .def_prop_ro("pipeline_depth", &Encoder::pipeline_depth)
         .def_prop_ro("in_flight", &Encoder::in_flight)
         .def("close", &Encoder::close,

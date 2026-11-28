@@ -33,20 +33,42 @@ cuda_library(
 )
 
 cc_library(
-    name = "xyb_impl",
-    hdrs = ["xyb_impl.cuh"],
+    name = "input_format",
+    hdrs = ["input_format.h"],
 )
 
-# Standalone stage kernel retained as the libjxl-oracle conformance harness over
-# the shared opsin transform (xyb_impl.cuh); the production path is the fused
-# front-end.
+cc_library(
+    name = "xyb_impl",
+    hdrs = ["xyb_impl.cuh"],
+    deps = [":input_format"],
+)
+
+cuda_library(
+    name = "frontend_source",
+    srcs = ["frontend_source.cu"],
+    hdrs = [
+        "frontend_source.cuh",
+        "frontend_source.h",
+    ],
+    copts = RUNTIME_COPTS,
+    deps = [
+        ":input_format",
+        ":xyb_impl",
+    ],
+)
+
+# Standalone kernel retained as the libjxl-oracle conformance harness over the
+# front end's sources (frontend_source.cuh).
 cuda_library(
     name = "xyb",
     testonly = True,
     srcs = ["xyb.cu"],
     hdrs = ["xyb.h"],
     copts = RUNTIME_COPTS,
-    deps = [":xyb_impl"],
+    deps = [
+        ":frontend_source",
+        ":input_format",
+    ],
 )
 
 cuda_library(
@@ -265,21 +287,22 @@ cc_binary(
 )
 
 cuda_library(
-    name = "nv12_to_xyb_dump_lib",
+    name = "xyb_dump_lib",
     testonly = True,
-    srcs = ["nv12_to_xyb_dump.cu"],
+    srcs = ["xyb_dump.cu"],
     deps = [
         ":dump_io",
+        ":input_format",
         ":xyb",
     ],
 )
 
 cc_binary(
-    name = "nv12_to_xyb_dump",
+    name = "xyb_dump",
     testonly = True,
-    srcs = ["nv12_to_xyb_dump_main.cc"],
+    srcs = ["xyb_dump_main.cc"],
     tags = ["gpu"],
-    deps = [":nv12_to_xyb_dump_lib"],
+    deps = [":xyb_dump_lib"],
 )
 
 cuda_library(
@@ -334,12 +357,12 @@ cuda_library(
         ":dct_impl",
         ":dct_mma_impl",
         ":exact_div",
+        ":frontend_source",
         ":gpu_arch",
         ":quant_consts",
         ":transform_select_impl",
         ":vardct_layout",
         ":warp_scan",
-        ":xyb_impl",
     ],
 )
 
@@ -349,6 +372,8 @@ cc_test(
     tags = ["gpu"],
     deps = [
         ":frontend_fused",
+        ":frontend_source",
+        ":input_format",
         ":quant_consts",
         ":vardct_layout",
         "@googletest//:gtest_main",
@@ -452,7 +477,9 @@ cuda_library(
         ":entropy",
         ":frontend_fused",
         ":frontend_quantize",
+        ":frontend_source",
         ":gpu_arch",
+        ":input_format",
         ":prefix_build",
         ":quant_consts",
         ":vardct_layout",
@@ -469,6 +496,7 @@ cc_test(
     deps = [
         ":device_support",
         ":frame_encoder",
+        ":input_format",
         "//src/bitstream:frame_assembly",
         "@googletest//:gtest_main",
         "@libjxl//lib:jpegxl",
@@ -507,6 +535,7 @@ cc_library(
         ":caller_context",
         ":device_support",
         ":frame_encoder",
+        ":input_format",
         ":worker_pool",
         "//:cujpegxl_headers",
         "//src/bitstream:frame_assembly",

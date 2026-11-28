@@ -26,6 +26,8 @@
 #include "entropy.h"
 #include "frontend_fused.h"
 #include "frontend_quantize.h"
+#include "frontend_source.h"
+#include "input_format.h"
 #include "prefix_build.h"
 #include "quant_calibration.h"
 #include "src/bitstream/container.h"
@@ -58,25 +60,28 @@ std::size_t aligned_plane_pitch(std::size_t width) {
     return (width + 511) & ~std::size_t{511};
 }
 
-struct Plane {
-    const std::uint8_t* data;
-    std::size_t pitch;
-};
-
-// `plane` itself if a texture can sample its pitch, else its `row_bytes` x `rows`
+// `image` with each plane whose pitch a texture cannot sample replaced by its
 // copy into `aligned` at aligned_plane_pitch(width), enqueued on `stream`.
 // Nullopt on a CUDA error.
-std::optional<Plane> texture_plane(Plane plane, std::size_t row_bytes, std::size_t rows,
-                                   std::size_t width, std::uint8_t* aligned, cudaStream_t stream) {
-    if (plane.pitch % TEXTURE_PITCH_ALIGNMENT == 0) {
-        return plane;
+std::optional<InputImage> texture_image(InputImage image, std::size_t width,
+                                        const std::array<std::uint8_t*, 2>& aligned,
+                                        cudaStream_t stream) {
+    const FormatInfo& info{format_info(image.format)};
+    for (std::size_t p{0}; p < info.plane_count; ++p) {
+        if (image.pitches[p] % TEXTURE_PITCH_ALIGNMENT == 0) {
+            continue;
+        }
+        const std::size_t pitch{aligned_plane_pitch(width)};
+        if (cudaMemcpy2DAsync(aligned[p], pitch, image.planes[p], image.pitches[p],
+                              row_bytes(info.planes[p], image.width),
+                              plane_rows(info.planes[p], image.height), cudaMemcpyDeviceToDevice,
+                              stream) != cudaSuccess) {
+            return std::nullopt;
+        }
+        image.planes[p] = aligned[p];
+        image.pitches[p] = pitch;
     }
-    const Plane copy{aligned, aligned_plane_pitch(width)};
-    if (cudaMemcpy2DAsync(aligned, copy.pitch, plane.data, plane.pitch, row_bytes, rows,
-                          cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-        return std::nullopt;
-    }
-    return copy;
+    return image;
 }
 
 // Grow-only page-locked host buffer of `T`, kept across frames.
@@ -185,8 +190,8 @@ private:
 };
 
 struct FrameBuffers {
-    std::uint8_t* aligned_luma{nullptr};
-    std::uint8_t* aligned_chroma{nullptr};
+    // The texture-readable copies of the semi-planar formats' planes.
+    std::array<std::uint8_t*, 2> aligned_planes{};
     __half* coeffs{nullptr};
     std::int8_t* acs{nullptr};
     std::int8_t* ytox_map{nullptr};
@@ -239,8 +244,10 @@ FrameBuffers carve_frame_buffers(ArenaCarver& carver, std::size_t width, std::si
     const std::size_t num_dc{bitstream::dc_group_count(width, height)};
     const std::size_t codes{num_dc * bitstream::HISTOGRAM_STRIDE};
     return FrameBuffers{
-        .aligned_luma = carver.take<std::uint8_t>(aligned_plane_pitch(width) * height),
-        .aligned_chroma = carver.take<std::uint8_t>(aligned_plane_pitch(width) * (height / 2)),
+        .aligned_planes = {carver.take<std::uint8_t>(aligned_plane_pitch(width) *
+                                                     plane_rows(LUMA_PLANE, height)),
+                           carver.take<std::uint8_t>(aligned_plane_pitch(width) *
+                                                     plane_rows(CHROMA_420_PLANE, height))},
         .coeffs = carver.take<__half>(3 * blocks * COEFFS_PER_BLOCK),
         .acs = carver.take<std::int8_t>(blocks),
         .ytox_map = carver.take<std::int8_t>(color_tiles),
@@ -295,7 +302,7 @@ struct Slot {
     Slot(const Slot&) = delete;
     Slot& operator=(const Slot&) = delete;
     ~Slot() {
-        textures.reset();
+        input.reset();
         release();
     }
 
@@ -328,7 +335,7 @@ struct Slot {
     PinnedBuffer<std::uint8_t> dc_body;
     PinnedBuffer<std::uint16_t> entries;
     PinnedBuffer<std::uint64_t> raw;
-    std::optional<Nv12Textures> textures;
+    std::optional<FrontendInput> input;
 
     std::size_t width{0};
     std::size_t height{0};
@@ -475,9 +482,8 @@ struct FrameEncoder::State {
                cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) == cudaSuccess;
     }
 
-    bool enqueue_frame(Slot& slot, const std::uint8_t* luma, std::size_t luma_pitch,
-                       const std::uint8_t* chroma, std::size_t chroma_pitch,
-                       cudaStream_t input_stream, float distance);
+    bool enqueue_frame(Slot& slot, const InputImage& image, cudaStream_t input_stream,
+                       cudaEvent_t input_consumed, float distance);
     void copy();
     bool issue_copies(Slot& slot);
     bool await_copies(const Slot& slot, std::uint64_t frame);
@@ -517,9 +523,8 @@ struct FrameEncoder::State {
     std::thread driver;
 };
 
-bool FrameEncoder::State::enqueue_frame(Slot& slot, const std::uint8_t* luma,
-                                        std::size_t luma_pitch, const std::uint8_t* chroma,
-                                        std::size_t chroma_pitch, cudaStream_t input_stream,
+bool FrameEncoder::State::enqueue_frame(Slot& slot, const InputImage& image,
+                                        cudaStream_t input_stream, cudaEvent_t input_consumed,
                                         float distance) {
     // The stages after the front end cover the frame padded to whole blocks.
     const std::size_t width{padded_to_blocks(slot.width)};
@@ -553,20 +558,20 @@ bool FrameEncoder::State::enqueue_frame(Slot& slot, const std::uint8_t* luma,
         return false;
     }
 
-    const std::optional<Plane> luma_src{texture_plane({luma, luma_pitch}, slot.width, slot.height,
-                                                      width, d.aligned_luma, slot.stream)};
-    const std::optional<Plane> chroma_src{
-        texture_plane({chroma, chroma_pitch}, (slot.width + 1) / 2 * 2, (slot.height + 1) / 2,
-                      width, d.aligned_chroma, slot.stream)};
-    if (!luma_src || !chroma_src) {
-        return false;
+    std::optional<InputImage> readable{image};
+    if (format_info(image.format).layout == InputLayout::SEMI_PLANAR_420) {
+        readable = texture_image(image, width, d.aligned_planes, slot.stream);
+        if (!readable) {
+            return false;
+        }
     }
-    slot.textures.emplace(luma_src->data, luma_src->pitch, chroma_src->data, chroma_src->pitch,
-                          slot.width, slot.height, slot.stream);
-
-    if (!encode_frontend(*slot.textures, slot.width, slot.height, distance, d.coeffs, d.acs,
+    slot.input.emplace(*readable, slot.stream);
+    if (!slot.input->valid() ||
+        !encode_frontend(slot.input->source(), slot.width, slot.height, distance, d.coeffs, d.acs,
                          d.adaptive_field, d.field_histogram, d.quant_field, d.calibration,
                          slot.stream) ||
+        (input_consumed != nullptr &&
+         cudaEventRecord(input_consumed, slot.stream) != cudaSuccess) ||
         !quantize_residual(d.coeffs, d.acs, d.quant_field, d.calibration, width, height, d.ytox_map,
                            d.ytob_map, d.ac, d.dc, d.nz_exact, d.nz_grid, d.order_stats,
                            slot.stream)) {
@@ -948,13 +953,12 @@ std::size_t FrameEncoder::in_flight() const {
     return static_cast<std::size_t>(state_->submitted - state_->received);
 }
 
-bool FrameEncoder::submit(const std::uint8_t* luma, std::size_t luma_pitch,
-                          const std::uint8_t* chroma, std::size_t chroma_pitch,
-                          cudaStream_t input_stream, std::size_t width, std::size_t height,
-                          float distance, std::uint8_t* out_file, std::size_t out_capacity) {
+bool FrameEncoder::submit(const InputImage& image, cudaStream_t input_stream,
+                          cudaEvent_t input_consumed, float distance, std::uint8_t* out_file,
+                          std::size_t out_capacity) {
     assert(in_flight() < pipeline_depth());
     State& s{*state_};
-    if (bitstream::ac_group_count(width, height) <= 1) {
+    if (bitstream::ac_group_count(image.width, image.height) <= 1) {
         return false;
     }
     Slot& slot{s.slots[s.submitted % s.depth]};
@@ -964,11 +968,11 @@ bool FrameEncoder::submit(const std::uint8_t* luma, std::size_t luma_pitch,
         !slot.wait_idle()) {
         return false;
     }
-    slot.width = width;
-    slot.height = height;
+    slot.width = image.width;
+    slot.height = image.height;
     slot.out_file = out_file;
     slot.out_capacity = out_capacity;
-    if (!s.enqueue_frame(slot, luma, luma_pitch, chroma, chroma_pitch, input_stream, distance)) {
+    if (!s.enqueue_frame(slot, image, input_stream, input_consumed, distance)) {
         return false;
     }
     {
