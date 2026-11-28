@@ -1,6 +1,6 @@
 # cujpegxl - GPU CUDA-accelerated JPEG XL encoder
 
-![logo](doc/logo_light.svg)
+![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/master/doc/logo_light.svg)
 
 [![CI](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml/badge.svg)](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml)
 
@@ -26,7 +26,7 @@ Maximum throughput can be achieved by pipelining multiple frames. Optimal pipeli
 
 Quality is close to libjxl. Some algorithmic approximations trade off a small amount of quality and compression rate in exchange for speed.
 
-![ssimulacra2](doc/2026-11-26_ssimulacra2.png)
+![ssimulacra2](https://media.githubusercontent.com/media/m-pilia/cujpegxl/master/doc/2026-11-26_ssimulacra2.png)
 
 The results above can be reproduced with the 100-image subset of `//eval_dataset` at 2160p resolution (`bazelisk run //eval_dataset:prepare_dataset -- --resolution 2160p --limit 100 ...`). See [Evaluation tools](#evaluation-tools) below for details.
 
@@ -86,7 +86,15 @@ cujpegxl_encoder_destroy(encoder);
 
 ### Python
 
-Python bindings are provided in [//python:cujpegxl](https://github.com/m-pilia/cujpegxl/blob/master/python/BUILD.bazel). A `cujpegxl.Encoder` is a pipelined encoder, and takes input buffers either from device memory through DLPack or `__cuda_array_interface__` (e.g. PyTorch, CuPy, JAX or Numba arrays) or from host memory through DLPack or the [buffer protocol](https://docs.python.org/3/c-api/buffer.html) (e.g. NumPy arrays or CPU PyTorch tensors).
+Python bindings are provided in [//python:cujpegxl](https://github.com/m-pilia/cujpegxl/blob/master/python/BUILD.bazel), and published on PyPI for Linux x86_64 and CPython 3.12 or newer:
+
+```sh
+pip install cujpegxl
+```
+
+The wheel needs an NVIDIA driver that supports the GPU, at least 525.60.13 on Linux (528.33 on Windows if using WSL) for the [supported architectures](#supported-architectures). Other GPU families run the PTX through the driver's JIT compiler, which needs at least 575.57.08 on Linux (576.57 on Windows).
+
+A `cujpegxl.Encoder` is a pipelined encoder, and takes input buffers either from device memory through DLPack or `__cuda_array_interface__` (e.g. PyTorch, CuPy, JAX or Numba arrays) or from host memory through DLPack or the [buffer protocol](https://docs.python.org/3/c-api/buffer.html) (e.g. NumPy arrays or CPU PyTorch tensors).
 
 ```python
 import cujpegxl

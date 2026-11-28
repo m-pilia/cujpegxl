@@ -17,6 +17,11 @@ constraint_value(
     constraint_setting = ":target_system",
 )
 
+constraint_value(
+    name = "manylinux_2_28",
+    constraint_setting = ":target_system",
+)
+
 config_setting(
     name = "is_linux_x86_64",
     constraint_values = [
@@ -65,6 +70,15 @@ platform(
     constraint_values = [
         ":jetson_jp72",
         "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+platform(
+    name = "manylinux_2_28_x86_64",
+    constraint_values = [
+        ":manylinux_2_28",
+        "@platforms//cpu:x86_64",
         "@platforms//os:linux",
     ],
 )

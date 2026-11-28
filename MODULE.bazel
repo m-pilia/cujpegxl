@@ -3,7 +3,7 @@
 
 module(
     name = "cujpegxl",
-    version = "0.0.0",
+    version = "0.0.1",
 )
 
 # Consumer-facing dependencies: anything needed to build and link the library.
@@ -11,6 +11,13 @@ bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "rules_cuda", version = "0.4.0")
+
+version_repository = use_repo_rule("//packaging:version.bzl", "version_repository")
+
+version_repository(
+    name = "cujpegxl_version",
+    version_file = "//:.cujpegxl_version",
+)
 
 # The CUDA toolkit, like the C++ toolchain, is selected by the root module:
 # rules_cuda only honours toolkit tags from the root, so this hermetic redist is
@@ -152,8 +159,16 @@ oci.pull(
     image = "docker.io/stereolabs/zed",
     platforms = ["linux/arm64"],
 )
+oci.pull(
+    name = "debian_10_image",
+    digest = "sha256:80e1ad5c0078c468f68fee567af03a7774cf6768447c62e515f1cbe7c2f01c93",
+    image = "docker.io/library/buildpack-deps",
+    platforms = ["linux/amd64"],
+)
 use_repo(
     oci,
+    "debian_10_image",
+    "debian_10_image_linux_amd64",
     "jetson_jp62_image",
     "jetson_jp62_image_linux_arm64",
     "jetson_jp72_image",
@@ -168,6 +183,22 @@ http_file(
     executable = True,
     sha256 = "b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71",
     url = "https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64",
+)
+
+# Licenses of the libraries linked into the Python extension, at the versions
+# nanobind_bazel builds.
+http_file(
+    name = "nanobind_license",
+    dev_dependency = True,
+    sha256 = "f305091a4e57805870b217a28ea4b1f16610eece8457d2370f822a9696b75836",
+    url = "https://raw.githubusercontent.com/wjakob/nanobind/v3.1.0/LICENSE",
+)
+
+http_file(
+    name = "robin_map_license",
+    dev_dependency = True,
+    sha256 = "11f2c685ba565a31aef1219f63a7a8845602c97bff70016b9e3278dfe51a2ec5",
+    url = "https://raw.githubusercontent.com/Tessil/robin-map/v1.4.0/LICENSE",
 )
 
 oci_sysroot = use_repo_rule("//toolchains/sysroot:repositories.bzl", "oci_sysroot")
@@ -199,6 +230,24 @@ oci_sysroot(
         "libgcc-13-dev",
         "libgcc-s1",
         "libstdc++-13-dev",
+        "libstdc++6",
+        "linux-libc-dev",
+    ],
+    python = "@python_3_12_x86_64-unknown-linux-gnu//:python",
+    umoci = "@umoci//file:downloaded",
+)
+
+# glibc 2.28 and GCC 8, the manylinux_2_28 baseline.
+oci_sysroot(
+    name = "manylinux_2_28_sysroot",
+    dev_dependency = True,
+    image = "@debian_10_image_linux_amd64//:index.json",
+    packages = [
+        "libc6",
+        "libc6-dev",
+        "libgcc-8-dev",
+        "libgcc1",
+        "libstdc++-8-dev",
         "libstdc++6",
         "linux-libc-dev",
     ],
@@ -274,9 +323,42 @@ llvm.extra_target_compatible_with(
     constraints = ["//platforms:jetson_jp72"],
     targets = ["linux-aarch64"],
 )
-use_repo(llvm, "llvm_toolchain", "llvm_toolchain_jetson_jp72", "llvm_toolchain_llvm")
 
+# A third instance for manylinux wheels. The stdc++ stdlibs link libstdc++
+# statically; libgcc is linked statically too, so binaries import only glibc.
+llvm.toolchain(
+    name = "llvm_toolchain_manylinux_2_28",
+    extra_link_flags = {"linux-x86_64": ["-static-libgcc"]},
+    extra_opt_compile_flags = {"": ["-O3"]},
+    llvm_version = "23.1.6",
+    stdlib = {"linux-x86_64": "stdc++-8"},
+)
+llvm.toolchain_root(
+    name = "llvm_toolchain_manylinux_2_28",
+    label = "@llvm_toolchain_llvm//:BUILD.bazel",
+)
+llvm.sysroot(
+    name = "llvm_toolchain_manylinux_2_28",
+    label = "@manylinux_2_28_sysroot//sysroot:sysroot",
+    targets = ["linux-x86_64"],
+)
+llvm.extra_target_compatible_with(
+    name = "llvm_toolchain_manylinux_2_28",
+    constraints = ["//platforms:manylinux_2_28"],
+    targets = ["linux-x86_64"],
+)
+use_repo(
+    llvm,
+    "llvm_toolchain",
+    "llvm_toolchain_jetson_jp72",
+    "llvm_toolchain_llvm",
+    "llvm_toolchain_manylinux_2_28",
+)
+
+# The unconstrained x86_64 toolchain also matches the manylinux platform, so the
+# manylinux one must be registered first.
 register_toolchains(
+    "@llvm_toolchain_manylinux_2_28//:cc-toolchain-x86_64-linux",
     "@llvm_toolchain//:cc-toolchain-x86_64-linux",
     "@llvm_toolchain//:cc-toolchain-aarch64-linux",
     "@llvm_toolchain_jetson_jp72//:cc-toolchain-aarch64-linux",
