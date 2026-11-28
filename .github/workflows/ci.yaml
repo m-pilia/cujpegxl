@@ -81,8 +81,65 @@ jobs:
       - name: Build Jetson JetPack 7.2 encode_bench
         run: bazelisk build --config=jetson_jp72 //tools/benchmark:encode_bench
 
+      - name: Build and test the wheel
+        run: |
+          bazelisk test //python:wheel_test
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$(bazelisk cquery --output=files //python:wheel)" "$RUNNER_TEMP/dist"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test the installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install "$RUNNER_TEMP"/dist/*.whl
+          "$RUNNER_TEMP/wheel-venv/bin/python" -I python/cujpegxl_test.py
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: ${{ runner.temp }}/dist/*.whl
+          if-no-files-found: error
+
       - name: Run clang-tidy
         run: bazelisk build --config=clang-tidy //...
 
       - name: Check formatting
         run: bazelisk run //tools/format:format.check
+
+  publish:
+    name: Publish to PyPI
+    needs: bazel
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-26.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check whether the version is on PyPI
+        id: pypi
+        run: |
+          version=$(cat .cujpegxl_version)
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/cujpegxl/$version/json")
+          case "$status" in
+            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected PyPI response status $status" >&2; exit 1 ;;
+          esac
+
+      - name: Download the wheel
+        if: steps.pypi.outputs.published == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: ${{ runner.temp }}/dist
+
+      - name: Upload to PyPI
+        if: steps.pypi.outputs.published == 'false'
+        run: pipx run --spec twine==7.0.0 twine upload --non-interactive "$RUNNER_TEMP"/dist/*.whl
