@@ -19,6 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # One architecture per device code branch: sm_61 without and sm_80 with
+      # the FP16 paths.
+      - name: Set CUDA architectures
+        run: echo 'build --@rules_cuda//cuda:archs=sm_61;sm_80' > .bazelrc.user
+
       - name: Install bazelisk
         run: |
           sudo curl -fsSLo /usr/local/bin/bazelisk \

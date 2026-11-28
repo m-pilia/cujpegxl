@@ -103,12 +103,12 @@ constexpr double MAX_ERROR{2.0e-3};
 constexpr double MAX_TEXTURED_ERROR{4.0e-6};
 
 bool tensor_cores_unsupported() {
-    return query_device_support(0).arch != GpuArch::SM87;
+    return !query_device_support(0).fp16_math;
 }
 
 TEST(DctMmaImplGpuTest, Dct32MatchesTheDefinition) {
     if (tensor_cores_unsupported()) {
-        GTEST_SKIP() << "the tensor-core DCT runs on sm_87 only";
+        GTEST_SKIP() << "the tensor-core DCT needs device code for sm_80 or newer";
     }
     const std::vector<float> tiles{test_tiles(32)};
     expect_matches_definition(dct32_mma_coefficients(tiles), tiles, 32, 32, MAX_ERROR);
@@ -116,7 +116,7 @@ TEST(DctMmaImplGpuTest, Dct32MatchesTheDefinition) {
 
 TEST(DctMmaImplGpuTest, Dct32ErrorScalesWithTheDeviationFromTheOffset) {
     if (tensor_cores_unsupported()) {
-        GTEST_SKIP() << "the tensor-core DCT runs on sm_87 only";
+        GTEST_SKIP() << "the tensor-core DCT needs device code for sm_80 or newer";
     }
     const std::vector<float> tiles{textured_tiles(32)};
     expect_matches_definition(dct32_mma_coefficients(tiles), tiles, 32, 32, MAX_TEXTURED_ERROR);
@@ -124,7 +124,7 @@ TEST(DctMmaImplGpuTest, Dct32ErrorScalesWithTheDeviationFromTheOffset) {
 
 TEST(DctMmaImplGpuTest, RegionTransformsMatchTheDefinition) {
     if (tensor_cores_unsupported()) {
-        GTEST_SKIP() << "the tensor-core DCT runs on sm_87 only";
+        GTEST_SKIP() << "the tensor-core DCT needs device code for sm_80 or newer";
     }
     const std::vector<float> regions{test_tiles(16)};
     for (const int n : {8, 16}) {
@@ -135,7 +135,7 @@ TEST(DctMmaImplGpuTest, RegionTransformsMatchTheDefinition) {
 
 TEST(DctMmaImplGpuTest, RegionErrorScalesWithTheDeviationFromTheOffset) {
     if (tensor_cores_unsupported()) {
-        GTEST_SKIP() << "the tensor-core DCT runs on sm_87 only";
+        GTEST_SKIP() << "the tensor-core DCT needs device code for sm_80 or newer";
     }
     const std::vector<float> regions{textured_tiles(16)};
     for (const int n : {8, 16}) {

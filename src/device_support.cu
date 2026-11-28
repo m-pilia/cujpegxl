@@ -26,7 +26,9 @@ DeviceQuery query_device_support(std::int32_t ordinal) {
     }
     // Every kernel is built for the same architectures as the probe, so the
     // driver picks the same image for all of them.
-    return {.support = DeviceSupport::SUPPORTED, .arch = gpu_arch(attributes.ptxVersion)};
+    return {.support = DeviceSupport::SUPPORTED,
+            .arch = gpu_arch(attributes.ptxVersion),
+            .fp16_math = fp16_math(attributes.ptxVersion)};
 }
 
 }  // namespace cujpegxl

@@ -295,12 +295,12 @@ __device__ inline void store_half4(__half* dst, const float* v) {
         Half4{{__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])}};
 }
 
-// On sm_87, the 32x32 Y candidate and the X and B transforms run on the tensor
-// cores (dct_mma_impl.cuh).
-constexpr bool DCT_MMA{COMPILED_ARCH == GpuArch::SM87};
-// On sm_87, parts of the adaptive quantization and the X/B gaborish run in
-// half2 arithmetic, whose throughput on sm_61 is 1/64 of FP32.
-constexpr bool HALF2_FRONTEND{COMPILED_ARCH == GpuArch::SM87};
+// With fp16_math, the 32x32 Y candidate and the X and B transforms run on the
+// tensor cores (dct_mma_impl.cuh).
+constexpr bool DCT_MMA{COMPILED_FP16_MATH};
+// With fp16_math, parts of the adaptive quantization and the X/B gaborish run
+// in half2 arithmetic, whose throughput on sm_61 is 1/64 of FP32.
+constexpr bool HALF2_FRONTEND{COMPILED_FP16_MATH};
 
 // Not const: a const table is placed in the constant bank, whose loads
 // serialize over the lanes' distinct addresses.
