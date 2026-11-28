@@ -36,7 +36,7 @@ cuda = use_extension("@rules_cuda//cuda:extensions.bzl", "toolchain")
 cuda.redist_json(
     name = "cujpegxl_cuda_redist",
     platforms = ["linux-x86_64"],
-    version = "12.6.3",
+    version = "12.9.2",
 )
 cuda.toolkit(name = "cuda")
 use_repo(cuda, "cuda")

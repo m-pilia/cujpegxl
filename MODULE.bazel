@@ -21,6 +21,18 @@ cuda = use_extension(
     "toolchain",
     dev_dependency = True,
 )
+
+# x86 builds: the last release targeting both Pascal (sm_61) and Blackwell
+# (sm_120).
+cuda.redist_json(
+    name = "cujpegxl_cuda_12_9_redist",
+    components = ["cccl", "cudart", "curand", "nvcc", "nvjpeg", "nvtx"],
+    platforms = ["linux-x86_64"],
+    sha256 = "236b051e6c7915a31ed9da369ea74ddb5b0fbf77eb1dffc10640e7ce6ed10257",
+    version = "12.9.2",
+)
+
+# JetPack 6.2.
 cuda.redist_json(
     name = "cujpegxl_cuda_redist",
     components = ["cccl", "cudart", "curand", "nvcc", "nvjpeg", "nvtx"],

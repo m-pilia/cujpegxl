@@ -587,7 +587,7 @@
     "@@rules_cuda+//cuda:extensions.bzl%toolchain": {
       "general": {
         "bzlTransitiveDigest": "1wQIUF+kfTcyVLBQ27L1lovc6DB3DNS63yUfIpsvXrw=",
-        "usagesDigest": "qPha7gw51o9yajPpZv6vB4dvY5c7zXVs1mNqiXZ17rc=",
+        "usagesDigest": "lf5CoRvng6EhIMiQax2CPNhhF2GJMu4eRWTRWCGGYgg=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
           "REPO_MAPPING:bazel_features+,bazel_features_version bazel_features++version_extension+bazel_features_version",
@@ -603,6 +603,90 @@
           "REPO_MAPPING:rules_cuda+,rules_cc rules_cc+"
         ],
         "generatedRepoSpecs": {
+          "cuda_cccl_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "cccl",
+              "descriptive_name": "CXX Core Compute Libraries",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.9.27-archive.tar.xz"
+              ],
+              "sha256": "8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa",
+              "strip_prefix": "cuda_cccl-linux-x86_64-12.9.27-archive",
+              "version": "12.9.27",
+              "toolkit_version": "12.9.2"
+            }
+          },
+          "cuda_cudart_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "cudart",
+              "descriptive_name": "CUDA Runtime (cudart)",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz"
+              ],
+              "sha256": "1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99",
+              "strip_prefix": "cuda_cudart-linux-x86_64-12.9.79-archive",
+              "version": "12.9.79",
+              "toolkit_version": "12.9.2"
+            }
+          },
+          "cuda_curand_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "curand",
+              "descriptive_name": "CUDA cuRAND",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/libcurand/linux-x86_64/libcurand-linux-x86_64-10.3.10.19-archive.tar.xz"
+              ],
+              "sha256": "48281b4caadb1cf790d44ac76b23c77d06f474c0b1799814f314aafec9258ad6",
+              "strip_prefix": "libcurand-linux-x86_64-10.3.10.19-archive",
+              "version": "10.3.10.19",
+              "toolkit_version": "12.9.2"
+            }
+          },
+          "cuda_nvcc_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "nvcc",
+              "descriptive_name": "CUDA NVCC",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz"
+              ],
+              "sha256": "7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35",
+              "strip_prefix": "cuda_nvcc-linux-x86_64-12.9.86-archive",
+              "version": "12.9.86",
+              "toolkit_version": "12.9.2"
+            }
+          },
+          "cuda_nvjpeg_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "nvjpeg",
+              "descriptive_name": "CUDA nvJPEG",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/libnvjpeg/linux-x86_64/libnvjpeg-linux-x86_64-12.4.0.76-archive.tar.xz"
+              ],
+              "sha256": "ddd8245b2803f5b55211261d7e5d7abf803c05f3b032238d0feaa6e09ea9401d",
+              "strip_prefix": "libnvjpeg-linux-x86_64-12.4.0.76-archive",
+              "version": "12.4.0.76",
+              "toolkit_version": "12.9.2"
+            }
+          },
+          "cuda_nvtx_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "nvtx",
+              "descriptive_name": "CUDA NVTX",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/linux-x86_64/cuda_nvtx-linux-x86_64-12.9.79-archive.tar.xz"
+              ],
+              "sha256": "819bc39192955e6ba2067de39b85f30e157de462945e54b12bfdeda429d793fb",
+              "strip_prefix": "cuda_nvtx-linux-x86_64-12.9.79-archive",
+              "version": "12.9.79",
+              "toolkit_version": "12.9.2"
+            }
+          },
           "cuda_cccl_linux_x86_64_12_6_3": {
             "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
             "attributes": {
@@ -1028,10 +1112,12 @@
             "attributes": {
               "component_name": "cccl",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
               "linux_x86_64_repos": {
+                "12.9.2": "cuda_cccl_linux_x86_64_12_9_2",
                 "12.6.3": "cuda_cccl_linux_x86_64_12_6_3",
                 "13.2.1": "cuda_cccl_linux_x86_64_13_2_1"
               },
@@ -1050,10 +1136,12 @@
             "attributes": {
               "component_name": "cudart",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
               "linux_x86_64_repos": {
+                "12.9.2": "cuda_cudart_linux_x86_64_12_9_2",
                 "12.6.3": "cuda_cudart_linux_x86_64_12_6_3",
                 "13.2.1": "cuda_cudart_linux_x86_64_13_2_1"
               },
@@ -1072,10 +1160,12 @@
             "attributes": {
               "component_name": "curand",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
               "linux_x86_64_repos": {
+                "12.9.2": "cuda_curand_linux_x86_64_12_9_2",
                 "12.6.3": "cuda_curand_linux_x86_64_12_6_3",
                 "13.2.1": "cuda_curand_linux_x86_64_13_2_1"
               },
@@ -1094,10 +1184,12 @@
             "attributes": {
               "component_name": "nvcc",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
               "linux_x86_64_repos": {
+                "12.9.2": "cuda_nvcc_linux_x86_64_12_9_2",
                 "12.6.3": "cuda_nvcc_linux_x86_64_12_6_3",
                 "13.2.1": "cuda_nvcc_linux_x86_64_13_2_1"
               },
@@ -1116,10 +1208,12 @@
             "attributes": {
               "component_name": "nvjpeg",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
               "linux_x86_64_repos": {
+                "12.9.2": "cuda_nvjpeg_linux_x86_64_12_9_2",
                 "12.6.3": "cuda_nvjpeg_linux_x86_64_12_6_3",
                 "13.2.1": "cuda_nvjpeg_linux_x86_64_13_2_1"
               },
@@ -1138,10 +1232,12 @@
             "attributes": {
               "component_name": "nvtx",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
               "linux_x86_64_repos": {
+                "12.9.2": "cuda_nvtx_linux_x86_64_12_9_2",
                 "12.6.3": "cuda_nvtx_linux_x86_64_12_6_3",
                 "13.2.1": "cuda_nvtx_linux_x86_64_13_2_1"
               },
@@ -1160,6 +1256,7 @@
             "attributes": {
               "component_name": "crt",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
@@ -1179,6 +1276,7 @@
             "attributes": {
               "component_name": "culibos",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
@@ -1198,6 +1296,7 @@
             "attributes": {
               "component_name": "nvvm",
               "versions": [
+                "12.9.2",
                 "12.6.3",
                 "13.2.1"
               ],
@@ -1332,6 +1431,20 @@
                 "nvtx": "@cuda_nvtx_toolchain_12_6_3"
               },
               "version": "12.6.3"
+            }
+          },
+          "cuda_toolchain_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_toolkit",
+            "attributes": {
+              "components_mapping": {
+                "cccl": "@cuda_cccl_linux_x86_64_12_9_2",
+                "cudart": "@cuda_cudart_linux_x86_64_12_9_2",
+                "curand": "@cuda_curand_linux_x86_64_12_9_2",
+                "nvcc": "@cuda_nvcc_linux_x86_64_12_9_2",
+                "nvjpeg": "@cuda_nvjpeg_linux_x86_64_12_9_2",
+                "nvtx": "@cuda_nvtx_linux_x86_64_12_9_2"
+              },
+              "version": "12.9.2"
             }
           },
           "cuda_cccl_toolchain_13_2_1": {
@@ -1530,6 +1643,7 @@
               "version": "13.2.1",
               "toolchain_repositories": {
                 "12.6.3": "@cuda_toolchain_12_6_3",
+                "12.9.2": "@cuda_toolchain_12_9_2",
                 "13.2.1": "@cuda_toolchain_13_2_1"
               }
             }
