@@ -1,7 +1,7 @@
 # Build toolchains
 
 The root module registers C++ toolchains from the pinned Clang 23.1.6
-distribution for three target platforms. All of them execute their compiler and
+distribution for four target platforms. All of them execute their compiler and
 linker on Linux x86_64.
 
 | Target platform | Config | CPU | System and C++ libraries |
@@ -9,6 +9,7 @@ linker on Linux x86_64.
 | `//platforms:linux_x86_64` | (default) | x86_64 | Existing host libstdc++ setup |
 | `//platforms:jetson_orin_nano_jp62` | `jetson_jp62` | Cortex-A78AE, AArch64 | JetPack 6.2 sysroot (Ubuntu 22.04), GCC 11 headers, dynamic libstdc++ |
 | `//platforms:jetson_orin_nano_jp72` | `jetson_jp72` | Cortex-A78AE, AArch64 | JetPack 7.2 sysroot (Ubuntu 24.04), GCC 13 headers, dynamic libstdc++ |
+| `//platforms:manylinux_2_28_x86_64` | (Python wheel) | x86_64 | Debian 10 sysroot (glibc 2.28), GCC 8 headers, static libstdc++ and libgcc |
 
 Linux x86_64 is the default host and target platform. Each Jetson toolchain is
 constrained by its release's `//platforms:jetson_jp62` or
@@ -19,6 +20,18 @@ the same distribution, because sysroot and C++ standard library are configured
 per target. The sysroot is declared as an input to both compilation and linking;
 target headers and libraries are selected from it rather than from the worker's
 system directories.
+
+The manylinux toolchain, a third instance, is constrained by
+`//platforms:manylinux_2_28` and registered before the unconstrained x86_64
+toolchain, which would match its platform as well. Its binaries need at most
+glibc 2.28, the `manylinux_2_28_x86_64` baseline, and import no C++ runtime
+library. No config selects it: the
+`//python:wheel` target applies the platform, together with `-c opt` and the
+wheel's CUDA architectures, through a transition:
+
+```sh
+bazelisk build //python:wheel
+```
 
 Select a Jetson platform with its config, e.g.:
 

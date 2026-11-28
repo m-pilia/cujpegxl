@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@cujpegxl_version//:version.bzl", "VERSION")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-
-VERSION = "0.0.0"
 
 SOVERSION = "1"
 
@@ -81,4 +82,22 @@ pkg_tar(
     ],
     extension = "tar.gz",
     visibility = ["//visibility:public"],
+)
+
+write_file(
+    name = "module_version",
+    out = "module_version.txt",
+    content = [module_version()],
+)
+
+write_file(
+    name = "version",
+    out = "version.txt",
+    content = [VERSION],
+)
+
+diff_test(
+    name = "module_version_test",
+    file1 = ":module_version",
+    file2 = ":version",
 )

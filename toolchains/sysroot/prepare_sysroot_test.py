@@ -9,7 +9,10 @@ from prepare_sysroot import (
     gcc_version,
     installed_packages,
     materialize_packages,
+    oci_manifest,
+    os_release_id,
     resolve_image_path,
+    write_sources,
 )
 
 
@@ -62,6 +65,63 @@ class ImagePathsTest(unittest.TestCase):
                 resolve_image_path(root, "/link")
 
 
+class OciManifestTest(unittest.TestCase):
+    def test_converts_docker_media_types(self):
+        manifest = {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {
+                "mediaType": "application/vnd.docker.container.image.v1+json",
+                "digest": "sha256:c0",
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    "digest": "sha256:l0",
+                    "size": 1,
+                }
+            ],
+        }
+
+        converted = oci_manifest(manifest)
+
+        self.assertEqual(
+            converted,
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": "sha256:c0",
+                },
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                        "digest": "sha256:l0",
+                        "size": 1,
+                    }
+                ],
+            },
+        )
+
+    def test_keeps_oci_manifests(self):
+        manifest = {
+            "schemaVersion": 2,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:c0",
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                    "digest": "sha256:l0",
+                }
+            ],
+        }
+
+        self.assertEqual(oci_manifest(manifest), manifest)
+
+
 class PackagesTest(unittest.TestCase):
     def test_materializes_only_package_owned_development_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -92,7 +152,7 @@ class PackagesTest(unittest.TestCase):
                 "/usr/share/common-licenses/GPL-3"
             )
 
-            packages = installed_packages(root, ["libc6-dev"])
+            packages = installed_packages(root, ["libc6-dev"], "arm64")
             materialize_packages(root, workspace / "sysroot", packages)
 
             self.assertEqual(packages["libc6-dev"]["version"], "2.35+b1")
@@ -115,11 +175,6 @@ class PackagesTest(unittest.TestCase):
                 path = workspace / "sysroot/usr/share/common-licenses" / name
                 self.assertEqual(path.read_text(), "GPL version 3 license text")
                 self.assertFalse(path.is_symlink())
-            self.assertIn(
-                "| libc6-dev | 2.35+b1 | "
-                "[glibc](https://launchpad.net/ubuntu/+source/glibc/2.35) | 2.35 |",
-                (workspace / "sysroot/SOURCES.md").read_text(),
-            )
 
     def test_materializes_merged_usr_linker_script_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -148,7 +203,7 @@ class PackagesTest(unittest.TestCase):
                 path.write_text(contents)
             (root / "lib").symlink_to("usr/lib")
 
-            packages = installed_packages(root, ["libc6-dev"])
+            packages = installed_packages(root, ["libc6-dev"], "arm64")
             materialize_packages(root, workspace / "sysroot", packages)
 
             alias = workspace / "sysroot/lib/libc.so.6"
@@ -180,7 +235,7 @@ class PackagesTest(unittest.TestCase):
                     "Architecture: arm64\nVersion: 2.35\n" + source_field
                 )
 
-                record = installed_packages(root, ["libc6"])["libc6"]
+                record = installed_packages(root, ["libc6"], "arm64")["libc6"]
 
                 self.assertEqual(record["source"], expected_source)
                 self.assertEqual(record["source_version"], expected_version)
@@ -195,7 +250,7 @@ class PackagesTest(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "Invalid source package: libc6"):
-                installed_packages(root, ["libc6"])
+                installed_packages(root, ["libc6"], "arm64")
 
     def test_rejects_missing_packages(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -206,7 +261,7 @@ class PackagesTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "Missing development packages: libc6-dev"
             ):
-                installed_packages(root, ["libc6-dev"])
+                installed_packages(root, ["libc6-dev"], "arm64")
 
     def test_rejects_wrong_package_architecture(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -217,8 +272,58 @@ class PackagesTest(unittest.TestCase):
                 "Architecture: amd64\nVersion: 2.35\n"
             )
 
-            with self.assertRaisesRegex(ValueError, "not ARM64"):
-                installed_packages(root, ["libc6-dev"])
+            with self.assertRaisesRegex(ValueError, "not arm64"):
+                installed_packages(root, ["libc6-dev"], "arm64")
+
+
+class SourcesTest(unittest.TestCase):
+    PACKAGES = {
+        "libc6-dev": {
+            "version": "2.28-10+deb10u1",
+            "architecture": "amd64",
+            "source": "glibc",
+            "source_version": "2.28-10+deb10u1",
+        }
+    }
+
+    def test_links_source_packages_in_distribution_archive(self):
+        for distribution, url in (
+            (
+                "debian",
+                "https://snapshot.debian.org/package/glibc/2.28-10%2Bdeb10u1/",
+            ),
+            (
+                "ubuntu",
+                "https://launchpad.net/ubuntu/+source/glibc/2.28-10%2Bdeb10u1",
+            ),
+        ):
+            with (
+                self.subTest(distribution=distribution),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                output = Path(temporary)
+
+                write_sources(output, self.PACKAGES, distribution, "amd64")
+
+                self.assertIn(
+                    f"| libc6-dev | 2.28-10+deb10u1 | [glibc]({url}) | 2.28-10+deb10u1 |",
+                    (output / "SOURCES.md").read_text(),
+                )
+
+    def test_rejects_unknown_distribution(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(ValueError, "Unsupported distribution"):
+                write_sources(Path(temporary), self.PACKAGES, "fedora", "amd64")
+
+    def test_reads_os_release_id(self):
+        for text, expected in (
+            ('NAME="Debian"\nID=debian\n', "debian"),
+            ('ID="ubuntu"\nVERSION_ID="24.04"\n', "ubuntu"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(os_release_id(text), expected)
+        with self.assertRaisesRegex(ValueError, "no ID"):
+            os_release_id('NAME="Debian"\n')
 
 
 if __name__ == "__main__":

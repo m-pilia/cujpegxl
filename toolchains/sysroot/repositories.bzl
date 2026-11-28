@@ -10,7 +10,7 @@ def _oci_sysroot_impl(ctx):
     prepare = ctx.path(ctx.attr._prepare)
     for input in [ctx.attr.image, ctx.attr.python, ctx.attr.umoci, ctx.attr._prepare]:
         ctx.watch(input)
-    ctx.report_progress("Extracting and validating the Jetson system sysroot")
+    ctx.report_progress("Extracting and validating the system sysroot")
     result = ctx.execute(
         [str(python), "-I", str(prepare), "--image", str(image), "--umoci", str(umoci)] + ctx.attr.packages,
         timeout = 1800,

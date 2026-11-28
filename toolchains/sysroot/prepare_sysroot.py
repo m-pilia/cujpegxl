@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,51 @@ import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
+
+# Keyed by the OCI architecture, which is also the dpkg architecture.
+TARGETS = {
+    "amd64": {
+        "triple": "x86_64-linux-gnu",
+        "elf_machine": 62,
+        "loader": "lib64/ld-linux-x86-64.so.2",
+    },
+    "arm64": {
+        "triple": "aarch64-linux-gnu",
+        "elf_machine": 183,
+        "loader": "lib/ld-linux-aarch64.so.1",
+    },
+}
+
+OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+
+# umoci unpacks only OCI images. Docker v2 images differ from them only in these
+# media types.
+DOCKER_MEDIA_TYPES = {
+    "application/vnd.docker.distribution.manifest.v2+json": OCI_MANIFEST,
+    "application/vnd.docker.container.image.v1+json": "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.image.rootfs.diff.tar.gzip": "application/vnd.oci.image.layer.v1.tar+gzip",
+}
+
+# Keyed by the os-release ID.
+SOURCE_ARCHIVES = {
+    "debian": ("Debian", "https://snapshot.debian.org/package/{source}/{version}/"),
+    "ubuntu": ("Ubuntu", "https://launchpad.net/ubuntu/+source/{source}/{version}"),
+}
+
+
+def oci_manifest(manifest):
+    def convert(descriptor):
+        media_type = descriptor.get("mediaType")
+        if media_type is None:
+            return descriptor
+        return descriptor | {
+            "mediaType": DOCKER_MEDIA_TYPES.get(media_type, media_type)
+        }
+
+    return convert(manifest) | {
+        "config": convert(manifest["config"]),
+        "layers": [convert(layer) for layer in manifest["layers"]],
+    }
 
 
 def resolve_image_path(root, path):
@@ -46,7 +92,7 @@ def resolve_image_path(root, path):
     return result
 
 
-def installed_packages(root, names):
+def installed_packages(root, names, architecture):
     records = {}
     for paragraph in (root / "var/lib/dpkg/status").read_text().split("\n\n"):
         fields = dict(
@@ -58,8 +104,8 @@ def installed_packages(root, names):
             name = fields["Package"]
             if fields.get("Status") != "install ok installed":
                 raise ValueError(f"Required package is not installed: {name}")
-            if fields.get("Architecture") != "arm64":
-                raise ValueError(f"Required package is not ARM64: {name}")
+            if fields.get("Architecture") != architecture:
+                raise ValueError(f"Required package is not {architecture}: {name}")
             source = re.fullmatch(
                 r"([a-z0-9][a-z0-9+.-]*)(?: \(([^()\s]+)\))?",
                 fields.get("Source", name),
@@ -87,6 +133,14 @@ def gcc_version(names):
     if len(versions) != 1:
         raise ValueError("Select exactly one libstdc++-<version>-dev package")
     return versions[0]
+
+
+def os_release_id(text):
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key == "ID":
+            return value.strip("\"'")
+    raise ValueError("os-release has no ID")
 
 
 def linker_script_inputs(path):
@@ -158,27 +212,35 @@ def materialize_packages(root, output, packages):
             raise ValueError(f"Not a regular license file: {entry.name}")
         shutil.copyfile(source, licenses / entry.name)
 
+
+def write_sources(output, packages, distribution, architecture):
+    if distribution not in SOURCE_ARCHIVES:
+        raise ValueError(f"Unsupported distribution: {distribution}")
+    name, url_template = SOURCE_ARCHIVES[distribution]
     sources = [
         "# Sysroot package sources\n",
-        "The links below identify the exact Ubuntu source packages for the included",
-        "ARM64 binaries. Each source page provides the original source archives,",
-        "Ubuntu packaging and patches, and a `.dsc` file with checksums.\n",
+        f"The links below identify the exact {name} source packages for the included",
+        f"{architecture} binaries. Each source page provides the original source archives,",
+        f"{name} packaging and patches, and a `.dsc` file with checksums.\n",
         "Package copyright notices are under `usr/share/doc/<package>/copyright`.",
         "The image's standard license texts are under `usr/share/common-licenses/`.\n",
         "| Binary package | Binary version | Source package | Source version |",
         "| --- | --- | --- | --- |",
     ]
-    for name, record in sorted(packages.items()):
+    for package, record in sorted(packages.items()):
         source = record["source"]
         version = record["source_version"]
-        url = f"https://launchpad.net/ubuntu/+source/{quote(source, safe='')}/{quote(version, safe='')}"
+        url = url_template.format(
+            source=quote(source, safe=""), version=quote(version, safe="")
+        )
         sources.append(
-            f"| {name} | {record['version']} | [{source}]({url}) | {version} |"
+            f"| {package} | {record['version']} | [{source}]({url}) | {version} |"
         )
     (output / "SOURCES.md").write_text("\n".join(sources) + "\n")
 
 
-def validate_sysroot(root, gcc):
+def validate_sysroot(root, gcc, target):
+    triple = target["triple"]
     required = [
         "usr/include/stdio.h",
         "usr/include/stdint.h",
@@ -187,11 +249,11 @@ def validate_sysroot(root, gcc):
         "usr/include/dlfcn.h",
         "usr/include/linux/types.h",
         f"usr/include/c++/{gcc}/vector",
-        f"usr/include/aarch64-linux-gnu/c++/{gcc}/bits/c++config.h",
-        "lib/ld-linux-aarch64.so.1",
+        f"usr/include/{triple}/c++/{gcc}/bits/c++config.h",
+        target["loader"],
     ]
     required += [
-        f"usr/lib/aarch64-linux-gnu/{name}"
+        f"usr/lib/{triple}/{name}"
         for name in (
             "crt1.o",
             "Scrt1.o",
@@ -203,7 +265,7 @@ def validate_sysroot(root, gcc):
         )
     ]
     required += [
-        f"usr/lib/gcc/aarch64-linux-gnu/{gcc}/{name}"
+        f"usr/lib/gcc/{triple}/{gcc}/{name}"
         for name in (
             "crtbegin.o",
             "crtbeginS.o",
@@ -221,9 +283,9 @@ def validate_sysroot(root, gcc):
         raise ValueError("Incomplete sysroot; missing files:\n" + "\n".join(missing))
 
     library_dirs = [
-        root / "lib/aarch64-linux-gnu",
-        root / "usr/lib/aarch64-linux-gnu",
-        root / f"usr/lib/gcc/aarch64-linux-gnu/{gcc}",
+        root / f"lib/{triple}",
+        root / f"usr/lib/{triple}",
+        root / f"usr/lib/gcc/{triple}/{gcc}",
     ]
     versions = {}
     elf_count = 0
@@ -236,10 +298,10 @@ def validate_sysroot(root, gcc):
                 if (
                     len(header) != 20
                     or header[4:6] != b"\x02\x01"
-                    or struct.unpack_from("<H", header, 18)[0] != 183
+                    or struct.unpack_from("<H", header, 18)[0] != target["elf_machine"]
                 ):
                     raise ValueError(
-                        f"Not an AArch64 ELF64 file: {path.relative_to(root)}"
+                        f"Not a {triple} ELF64 file: {path.relative_to(root)}"
                     )
                 elf_count += 1
                 if path.name in ("libc.so.6", "libstdc++.so.6", "libgcc_s.so.1"):
@@ -300,18 +362,36 @@ def prepare_sysroot(image, umoci, packages, output):
     manifest = json.loads((image / "blobs" / algorithm / digest).read_text())
     algorithm, digest = manifest["config"]["digest"].split(":", 1)
     config = json.loads((image / "blobs" / algorithm / digest).read_text())
-    if (config["os"], config["architecture"]) != ("linux", "arm64"):
-        raise ValueError("Sysroot image must target Linux ARM64")
+    architecture = config["architecture"]
+    if config["os"] != "linux" or architecture not in TARGETS:
+        raise ValueError(
+            f"Unsupported sysroot image platform: {config['os']}/{architecture}"
+        )
+    target = TARGETS[architecture]
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         work = Path(temporary)
         layout = work / "image"
-        layout.mkdir()
-        descriptor.setdefault("annotations", {})[
-            "org.opencontainers.image.ref.name"
-        ] = "sysroot"
-        (layout / "index.json").write_text(json.dumps(index))
+        for directory in (image / "blobs").iterdir():
+            (layout / "blobs" / directory.name).mkdir(parents=True)
+            for blob in directory.iterdir():
+                (layout / "blobs" / directory.name / blob.name).symlink_to(blob)
+        unpacked = json.dumps(oci_manifest(manifest)).encode()
+        unpacked_digest = hashlib.sha256(unpacked).hexdigest()
+        (layout / "blobs/sha256" / unpacked_digest).write_bytes(unpacked)
+        unpacked_index = index | {
+            "manifests": [
+                descriptor
+                | {
+                    "mediaType": OCI_MANIFEST,
+                    "digest": f"sha256:{unpacked_digest}",
+                    "size": len(unpacked),
+                    "annotations": descriptor.get("annotations", {})
+                    | {"org.opencontainers.image.ref.name": "sysroot"},
+                }
+            ]
+        }
+        (layout / "index.json").write_text(json.dumps(unpacked_index))
         (layout / "oci-layout").write_text((image / "oci-layout").read_text())
-        (layout / "blobs").symlink_to(image / "blobs", target_is_directory=True)
         subprocess.run(
             [
                 str(umoci),
@@ -324,15 +404,19 @@ def prepare_sysroot(image, umoci, packages, output):
             check=True,
         )
         root = work / "bundle/rootfs"
-        records = installed_packages(root, packages)
+        os_release = resolve_image_path(root, "/etc/os-release").read_text()
+        records = installed_packages(root, packages, architecture)
         materialize_packages(root, output / "sysroot", records)
-        report = validate_sysroot(output / "sysroot", gcc)
+        write_sources(
+            output / "sysroot", records, os_release_id(os_release), architecture
+        )
+        report = validate_sysroot(output / "sysroot", gcc, target)
         report.update(
             {
                 "image_manifest": descriptor["digest"],
-                "architecture": "aarch64-linux-gnu",
+                "architecture": target["triple"],
                 "packages": records,
-                "os_release": resolve_image_path(root, "/etc/os-release").read_text(),
+                "os_release": os_release,
             }
         )
         (output / "abi.json").write_text(
