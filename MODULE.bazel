@@ -201,6 +201,24 @@ http_file(
     url = "https://raw.githubusercontent.com/Tessil/robin-map/v1.4.0/LICENSE",
 )
 
+# License of the build host's libstdc++, statically linked into the x86 shared
+# library. Its texts are the same across GCC releases, so one release is pinned.
+http_file(
+    name = "gcc_copying3",
+    dev_dependency = True,
+    downloaded_file_path = "COPYING3",
+    sha256 = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+    url = "https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-16.2.0/COPYING3",
+)
+
+http_file(
+    name = "gcc_copying_runtime",
+    dev_dependency = True,
+    downloaded_file_path = "COPYING.RUNTIME",
+    sha256 = "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+    url = "https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-16.2.0/COPYING.RUNTIME",
+)
+
 oci_sysroot = use_repo_rule("//toolchains/sysroot:repositories.bzl", "oci_sysroot")
 
 oci_sysroot(

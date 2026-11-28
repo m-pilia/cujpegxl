@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
@@ -71,15 +72,58 @@ pkg_files(
     prefix = "lib/pkgconfig",
 )
 
+# Only the x86 library links libstdc++ statically; the Jetson ones link it
+# dynamically.
+copy_file(
+    name = "third_party_notices",
+    src = select({
+        "//platforms:is_jetson_jp62": "THIRD_PARTY_NOTICES_jetson",
+        "//platforms:is_jetson_jp72": "THIRD_PARTY_NOTICES_jetson",
+        "//platforms:is_linux_x86_64": "THIRD_PARTY_NOTICES_x86_64",
+    }),
+    out = "THIRD_PARTY_NOTICES",
+)
+
+pkg_files(
+    name = "pkg_licenses",
+    srcs = [
+        ":third_party_notices",
+        "//:LICENSE",
+    ],
+    prefix = "share/licenses/cujpegxl",
+)
+
+pkg_files(
+    name = "pkg_cudart_license",
+    srcs = ["@cuda//:cudart_license"],
+    prefix = "share/licenses/cujpegxl/cudart",
+    renames = {"@cuda//:cudart_license": "LICENSE"},
+)
+
+pkg_files(
+    name = "pkg_gcc_licenses",
+    srcs = [
+        "@gcc_copying3//file",
+        "@gcc_copying_runtime//file",
+    ],
+    prefix = "share/licenses/cujpegxl/gcc",
+)
+
 pkg_tar(
     name = "install_tree",
     srcs = [
         ":pkg_cmake",
+        ":pkg_cudart_license",
         ":pkg_headers",
         ":pkg_lib",
         ":pkg_lib_symlink",
+        ":pkg_licenses",
         ":pkg_pkgconfig",
-    ],
+    ] + select({
+        "//platforms:is_jetson_jp62": [],
+        "//platforms:is_jetson_jp72": [],
+        "//platforms:is_linux_x86_64": [":pkg_gcc_licenses"],
+    }),
     extension = "tar.gz",
     visibility = ["//visibility:public"],
 )
