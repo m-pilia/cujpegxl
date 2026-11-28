@@ -45,9 +45,8 @@ std::size_t log_alpha_size_for(std::size_t alphabet_size) {
     return log;
 }
 
-void check_decodes(const std::vector<std::uint32_t>& histogram) {
+void check_decodes(const std::vector<std::uint32_t>& histogram, std::size_t log_alpha_size) {
     const std::size_t alphabet_size{histogram.size()};
-    const std::size_t log_alpha_size{log_alpha_size_for(alphabet_size)};
 
     // A single-context rANS entropy header around the histogram description.
     BitWriter w{};
@@ -92,6 +91,24 @@ void check_decodes(const std::vector<std::uint32_t>& histogram) {
     }
 }
 
+void check_decodes(const std::vector<std::uint32_t>& histogram) {
+    check_decodes(histogram, log_alpha_size_for(histogram.size()));
+}
+
+std::vector<std::uint32_t> random_histogram(std::mt19937& rng, std::size_t alphabet_size) {
+    const std::uint32_t scale{1u << (rng() % 24)};
+    const double decay{0.5 + 0.5 * static_cast<double>(rng() % 1000) / 1000.0};
+    std::vector<std::uint32_t> h(alphabet_size, 0);
+    double weight{static_cast<double>(scale)};
+    for (std::size_t s{0}; s < alphabet_size; ++s) {
+        if (rng() % 4 != 0) {
+            h[s] = static_cast<std::uint32_t>(weight * static_cast<double>(1 + rng() % 8) / 8);
+        }
+        weight *= decay;
+    }
+    return h;
+}
+
 TEST(Ans, EmptyHistogram) {
     check_decodes({0});
     check_decodes({0, 0, 0, 0});
@@ -134,18 +151,29 @@ TEST(Ans, RandomHistograms) {
     std::mt19937 rng{1234};
     for (int iter{0}; iter < 3000; ++iter) {
         const std::size_t alphabet_size{1 + rng() % (iter % 3 == 0 ? 256 : 64)};
-        const std::uint32_t scale{1u << (rng() % 24)};
-        const double decay{0.5 + 0.5 * static_cast<double>(rng() % 1000) / 1000.0};
-        std::vector<std::uint32_t> h(alphabet_size, 0);
-        double weight{static_cast<double>(scale)};
-        for (std::size_t s{0}; s < alphabet_size; ++s) {
-            if (rng() % 4 != 0) {
-                h[s] = static_cast<std::uint32_t>(weight * static_cast<double>(1 + rng() % 8) / 8);
-            }
-            weight *= decay;
-        }
+        const auto h{random_histogram(rng, alphabet_size)};
         SCOPED_TRACE(iter);
         check_decodes(h);
+    }
+}
+
+// Alias tables larger than the alphabet needs, as signalled for AC histograms.
+TEST(Ans, AliasTableSizes) {
+    std::mt19937 rng{5678};
+    for (std::size_t log_alpha_size{5}; log_alpha_size <= 8; ++log_alpha_size) {
+        SCOPED_TRACE(log_alpha_size);
+        const std::size_t table_size{std::size_t{1} << log_alpha_size};
+        std::vector<std::uint32_t> single(table_size, 0);
+        single.back() = 1000;
+        check_decodes(single, log_alpha_size);
+        check_decodes({7, 0, 1000}, log_alpha_size);
+        // Every count is the entry size: no entry has an alias.
+        check_decodes(std::vector<std::uint32_t>(table_size, 1000), log_alpha_size);
+        check_decodes({5, 3, 1, 1}, log_alpha_size);
+        for (int iter{0}; iter < 300; ++iter) {
+            SCOPED_TRACE(iter);
+            check_decodes(random_histogram(rng, 1 + rng() % table_size), log_alpha_size);
+        }
     }
 }
 

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <numeric>
 
 #include "bit_sink.h"
 
@@ -439,14 +440,18 @@ void build_reverse_map(const Counts& counts, std::int32_t alphabet_size, std::si
         out.offset[s] = static_cast<std::uint16_t>(offset);
         offset += static_cast<std::uint32_t>(counts[s]);
     }
-    for (std::uint32_t value{0}; value < ANS_TAB_SIZE; ++value) {
-        const AliasEntry& e{entries[value >> log_entry_size]};
-        const std::uint32_t pos{value & (entry_size - 1)};
-        const bool greater{pos >= e.cutoff};
-        const std::uint32_t symbol{greater ? e.right_value : value >> log_entry_size};
-        const std::uint32_t slot{(greater ? e.offsets1 : 0) + pos};
-        assert(slot < out.freq[symbol]);
-        out.reverse_map[out.offset[symbol] + slot] = static_cast<std::uint16_t>(value);
+    // An entry's values fill two runs of consecutive slots: its own symbol's and right_value's.
+    for (std::size_t i{0}; i < table_size; ++i) {
+        const AliasEntry& e{entries[i]};
+        assert(e.cutoff < entry_size && e.cutoff <= out.freq[i]);
+        assert(e.offsets1 + entry_size <= out.freq[e.right_value]);
+        const auto first{static_cast<std::uint16_t>(i << log_entry_size)};
+        std::uint16_t* const own{out.reverse_map.data() + out.offset[i]};
+        std::iota(own, own + e.cutoff, first);
+        std::uint16_t* const right{out.reverse_map.data() + out.offset[e.right_value] + e.offsets1 +
+                                   e.cutoff};
+        std::iota(right, right + (entry_size - e.cutoff),
+                  static_cast<std::uint16_t>(first + e.cutoff));
     }
 }
 
