@@ -26,9 +26,52 @@ def synthetic_nv12(width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
     return luma, chroma
 
 
+def synthetic_rgb(width: int, height: int) -> np.ndarray:
+    y, x = np.mgrid[0:height, 0:width]
+    pixels = [(x * 3 + y * 5) & 0xFF, (x * 7 + y * 2) & 0xFF, (x + y * 11) & 0xFF]
+    return np.stack(pixels, axis=2).astype(np.uint8)
+
+
+def synthetic_uyvy(width: int, height: int) -> np.ndarray:
+    y, x = np.mgrid[0:height, 0 : (width + 1) // 2 * 4]
+    return ((x * 5 + y * 3) & 0xFF).astype(np.uint8)
+
+
+def swapped_chroma(chroma: np.ndarray) -> np.ndarray:
+    swapped = chroma.copy()
+    swapped[:, 0::2] = chroma[:, 1::2]
+    swapped[:, 1::2] = chroma[:, 0::2]
+    return swapped
+
+
+def with_fourth_byte(pixels: np.ndarray, seed: int) -> np.ndarray:
+    fourth = np.random.default_rng(seed).integers(0, 256, pixels.shape[:2] + (1,), np.uint8)
+    return np.concatenate([pixels, fourth], axis=2)
+
+
+def frames(width: int, height: int) -> dict[str, tuple[cujpegxl.Format, tuple[np.ndarray, ...]]]:
+    """The same samples in each format, with random fourth bytes."""
+    F = cujpegxl.Format
+    luma, chroma = synthetic_nv12(width, height)
+    uyvy = synthetic_uyvy(width, height)
+    yuyv = uyvy.reshape(height, -1, 4)[:, :, [1, 0, 3, 2]].reshape(height, -1)
+    rgb = synthetic_rgb(width, height)
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    return {
+        "NV12": (F.NV12, (luma, chroma)),
+        "NV21": (F.NV21, (luma, swapped_chroma(chroma))),
+        "UYVY": (F.UYVY, (uyvy,)),
+        "YUYV": (F.YUYV, (yuyv,)),
+        "RGB8": (F.RGB8, (rgb,)),
+        "BGR8": (F.BGR8, (bgr,)),
+        "RGBA8": (F.RGBA8, (with_fourth_byte(rgb, 0),)),
+        "BGRA8": (F.BGRA8, (with_fourth_byte(bgr, 1),)),
+    }
+
+
 def strided(plane: np.ndarray) -> np.ndarray:
     """A view of `plane` whose row stride exceeds its row size."""
-    wide = np.zeros((plane.shape[0], plane.shape[1] + 64), np.uint8)
+    wide = np.zeros((plane.shape[0], plane.shape[1] + 64) + plane.shape[2:], np.uint8)
     wide[:, : plane.shape[1]] = plane
     return wide[:, : plane.shape[1]]
 
@@ -132,6 +175,101 @@ class EncodeTest(unittest.TestCase):
                 for name, (luma_input, chroma_input) in cases.items():
                     with self.subTest(size=(width, height), input=name):
                         self.assertEqual(encoder.encode(luma_input, chroma_input), expected)
+
+    def test_formats_encode_identically_across_input_layouts(self):
+        with cujpegxl.Encoder(*EVEN) as encoder:
+            for width, height in (EVEN, ODD):
+                encoder.configure(width, height, 1.0)
+                for name, (fmt, planes) in frames(width, height).items():
+                    expected = encoder.encode(*planes, format=fmt)
+                    cases = {
+                        "host strided": [strided(p) for p in planes],
+                        "DLPack device": [dlpack(p) for p in planes],
+                        "CAI device": [cai(p) for p in planes],
+                        "padded CAI device": [cai(p, row_pitch=padded_pitch(p)) for p in planes],
+                    }
+                    if fmt in (cujpegxl.Format.UYVY, cujpegxl.Format.YUYV):
+                        cases["3-D host"] = [planes[0].reshape(height, -1, 2)]
+                        cases["3-D DLPack device"] = [dlpack(planes[0].reshape(height, -1, 2))]
+                    for case, inputs in cases.items():
+                        with self.subTest(size=(width, height), format=name, input=case):
+                            self.assertEqual(encoder.encode(*inputs, format=fmt), expected)
+
+    def test_formats_of_the_same_samples_encode_identically(self):
+        with cujpegxl.Encoder(*ODD) as encoder:
+            encoded = {name: encoder.encode(*planes, format=fmt)
+                       for name, (fmt, planes) in frames(*ODD).items()}
+        for name, reference in (("NV21", "NV12"), ("YUYV", "UYVY"), ("BGR8", "RGB8"),
+                                ("RGBA8", "RGB8"), ("BGRA8", "RGB8")):
+            with self.subTest(name):
+                self.assertEqual(encoded[name], encoded[reference])
+
+    def test_colour_description_applies_to_ycbcr_only(self):
+        F = cujpegxl.Format
+        descriptions = {
+            "BT.601": {"matrix": cujpegxl.YcbcrMatrix.BT601},
+            "limited range": {"range": cujpegxl.YcbcrRange.LIMITED},
+            "left siting": {"siting": cujpegxl.ChromaSiting.LEFT},
+        }
+        all_frames = frames(*EVEN)
+        with cujpegxl.Encoder(*EVEN) as encoder:
+            for name, (fmt, planes) in all_frames.items():
+                default = encoder.encode(*planes, format=fmt)
+                for description, keywords in descriptions.items():
+                    ignored = (fmt not in (F.NV12, F.NV21, F.UYVY, F.YUYV)
+                               or ("siting" in keywords and fmt in (F.UYVY, F.YUYV)))
+                    with self.subTest(format=name, description=description):
+                        encoded = encoder.encode(*planes, format=fmt, **keywords)
+                        if ignored:
+                            self.assertEqual(encoded, default)
+                        else:
+                            self.assertNotEqual(encoded, default)
+
+    def test_device_input_may_be_reused_once_the_consumed_event_completes(self):
+        luma, chroma = synthetic_nv12(*EVEN)
+        stream = da.Stream()
+        consumed = da.Event()
+        with cujpegxl.Encoder(*EVEN) as encoder:
+            expected = encoder.encode(luma, chroma)
+        # A fresh encoder, whose submit returns before the delay: the encoder
+        # reads the planes late, so an event that completes before its reads
+        # lets the overwrite reach the file. Collecting a DeviceArray
+        # synchronizes the device, so the collector stays off meanwhile.
+        with cujpegxl.Encoder(*EVEN) as encoder:
+            planes = (da.DeviceArray(luma), da.DeviceArray(chroma))
+            gc.collect()
+            gc.disable()
+            try:
+                stream.delay(200)
+                encoder.submit(*(Dlpack(p) for p in planes), stream=stream.handle,
+                               consumed_event=consumed.handle)
+                consumed.synchronize()
+                for plane in planes:
+                    plane.fill(0)
+            finally:
+                gc.enable()
+            self.assertEqual(encoder.receive(), expected)
+
+    def test_rejects_planes_not_matching_the_format(self):
+        width, height = ODD
+        F = cujpegxl.Format
+        luma, chroma = synthetic_nv12(width, height)
+        rgb = synthetic_rgb(width, height)
+        uyvy = synthetic_uyvy(width, height)
+        cases = {
+            "one NV12 plane": (F.NV12, (luma,)),
+            "two RGB8 planes": (F.RGB8, (rgb, rgb)),
+            "4-byte pixels as RGB8": (F.RGB8, (with_fourth_byte(rgb, 0),)),
+            "3-byte pixels as RGBA8": (F.RGBA8, (rgb,)),
+            "UYVY missing the last pair": (F.UYVY, (uyvy[:, :-4],)),
+            "UYVY rows not 4-byte aligned": (
+                F.UYVY, (cai(uyvy, row_pitch=uyvy[0].nbytes + 2),)),
+        }
+        with cujpegxl.Encoder(width, height) as encoder:
+            for name, (fmt, planes) in cases.items():
+                with self.subTest(name), self.assertRaises(ValueError):
+                    encoder.encode(*planes, format=fmt)
+            self.assertEqual(encoder.in_flight, 0)
 
     def test_dlpack_input_is_read_after_the_submit_stream_work(self):
         luma, chroma = synthetic_nv12(*EVEN)

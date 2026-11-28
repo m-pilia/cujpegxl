@@ -30,6 +30,15 @@ Quality is close to libjxl. Some algorithmic approximations trade off a small am
 
 The results above can be reproduced with the 100-image subset of `//eval_dataset` at 2160p resolution (`bazelisk run //eval_dataset:prepare_dataset -- --resolution 2160p --limit 100 ...`). See [Evaluation tools](#evaluation-tools) below for details.
 
+## Input formats
+
+The encoder supports 8-bit sRGB input in these formats:
+- YUV420 (`NV12` or `NV21`)
+- Packed YUV422 (`UYVY` or `YUYV`)
+- Packed `RGB8`/`BGR8` (or `RGBA8`/`BGRA8`)
+
+YUV can be BT.709 or BT.601, either in full or limited range.
+
 ## Usage
 
 ### C and C++
@@ -60,9 +69,10 @@ for (int frame = 0; frame < frame_count; ++frame) {
         fwrite(encoded->data, 1, encoded->size, file);
     }
     /* Device pointers to the frame's NV12 planes, e.g. from a decoder or camera. */
-    cujpegxl_nv12_input input = {
-        .luma = d_luma[frame], .chroma = d_chroma[frame],
-        .luma_pitch = luma_pitch, .chroma_pitch = chroma_pitch,
+    cujpegxl_input input = {
+        .format = CUJPEGXL_FORMAT_NV12,
+        .planes = {d_luma[frame], d_chroma[frame]},
+        .pitches = {luma_pitch, chroma_pitch},
         .stream = stream, /* the stream the planes were written on */
     };
     cujpegxl_encoder_submit(encoder, &input, &outputs[frame % 2]);
@@ -81,12 +91,11 @@ Python bindings are provided in [//python:cujpegxl](https://github.com/m-pilia/c
 ```python
 import cujpegxl
 
-# luma: (2160, 3840) and chroma: (1080, 3840) uint8 arrays, e.g. CUDA tensors.
 with cujpegxl.Encoder(3840, 2160, distance=1.0, pipeline_depth=2) as encoder:
-    for luma, chroma in frames:
+    for rgb in frames:
         if encoder.in_flight == encoder.pipeline_depth:
             file.write(encoder.receive())
-        encoder.submit(luma, chroma, stream=stream)  # the stream the planes were written on
+        encoder.submit(rgb, format=cujpegxl.Format.RGB8, stream=stream)  # the stream the buffer was written on
     while encoder.in_flight:
         file.write(encoder.receive())
 ```

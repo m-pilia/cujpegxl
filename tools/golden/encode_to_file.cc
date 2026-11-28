@@ -16,6 +16,7 @@
 
 #include "src/device_support.h"
 #include "src/frame_encoder.h"
+#include "src/input_format.h"
 #include "src/worker_pool.h"
 
 namespace {
@@ -111,8 +112,12 @@ int main(int argc, char** argv) {
 
     std::vector<std::uint8_t> out_file(cujpegxl::max_encoded_size(width, height));
     cujpegxl::FrameEncoder encoder{device, query.arch, cujpegxl::default_worker_threads(), 1};
-    if (!encoder.submit(d_luma, width, d_chroma, chroma_pitch, nullptr, width, height, distance,
-                        out_file.data(), out_file.size())) {
+    const cujpegxl::InputImage image{.format = cujpegxl::InputFormat::NV12,
+                                     .width = width,
+                                     .height = height,
+                                     .planes = {d_luma, d_chroma},
+                                     .pitches = {width, chroma_pitch}};
+    if (!encoder.submit(image, nullptr, nullptr, distance, out_file.data(), out_file.size())) {
         die("submit failed");
     }
     const cujpegxl::EncodeResult result{encoder.receive()};

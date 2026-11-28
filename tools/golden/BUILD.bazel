@@ -13,6 +13,7 @@ cc_binary(
     deps = [
         "//src:device_support",
         "//src:frame_encoder",
+        "//src:input_format",
         "//src:worker_pool",
     ],
 )

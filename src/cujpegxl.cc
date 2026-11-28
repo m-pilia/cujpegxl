@@ -5,12 +5,15 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include "caller_context.h"
 #include "device_support.h"
 #include "frame_encoder.h"
+#include "input_format.h"
 #include "src/bitstream/frame_assembly.h"
 #include "worker_pool.h"
 
@@ -36,6 +39,89 @@ cujpegxl_status validate_config(const cujpegxl_config& config) {
         return CUJPEGXL_UNSUPPORTED_RESOLUTION;
     }
     return CUJPEGXL_OK;
+}
+
+std::optional<cujpegxl::InputFormat> input_format(cujpegxl_format format) {
+    switch (format) {
+        case CUJPEGXL_FORMAT_NV12:
+            return cujpegxl::InputFormat::NV12;
+        case CUJPEGXL_FORMAT_NV21:
+            return cujpegxl::InputFormat::NV21;
+        case CUJPEGXL_FORMAT_UYVY:
+            return cujpegxl::InputFormat::UYVY;
+        case CUJPEGXL_FORMAT_YUYV:
+            return cujpegxl::InputFormat::YUYV;
+        case CUJPEGXL_FORMAT_RGB8:
+            return cujpegxl::InputFormat::RGB8;
+        case CUJPEGXL_FORMAT_BGR8:
+            return cujpegxl::InputFormat::BGR8;
+        case CUJPEGXL_FORMAT_RGBA8:
+            return cujpegxl::InputFormat::RGBA8;
+        case CUJPEGXL_FORMAT_BGRA8:
+            return cujpegxl::InputFormat::BGRA8;
+    }
+    return std::nullopt;
+}
+
+std::optional<cujpegxl::YcbcrMatrix> ycbcr_matrix(cujpegxl_ycbcr_matrix matrix) {
+    switch (matrix) {
+        case CUJPEGXL_YCBCR_MATRIX_BT709:
+            return cujpegxl::YcbcrMatrix::BT709;
+        case CUJPEGXL_YCBCR_MATRIX_BT601:
+            return cujpegxl::YcbcrMatrix::BT601;
+    }
+    return std::nullopt;
+}
+
+std::optional<cujpegxl::YcbcrRange> ycbcr_range(cujpegxl_ycbcr_range range) {
+    switch (range) {
+        case CUJPEGXL_YCBCR_RANGE_FULL:
+            return cujpegxl::YcbcrRange::FULL;
+        case CUJPEGXL_YCBCR_RANGE_LIMITED:
+            return cujpegxl::YcbcrRange::LIMITED;
+    }
+    return std::nullopt;
+}
+
+std::optional<cujpegxl::ChromaSiting> chroma_siting(cujpegxl_chroma_siting siting) {
+    switch (siting) {
+        case CUJPEGXL_CHROMA_SITING_CENTER:
+            return cujpegxl::ChromaSiting::CENTER;
+        case CUJPEGXL_CHROMA_SITING_LEFT:
+            return cujpegxl::ChromaSiting::LEFT;
+    }
+    return std::nullopt;
+}
+
+// The image `input` describes for a frame of `config`'s size; nullopt if the
+// descriptor is invalid.
+std::optional<cujpegxl::InputImage> input_image(const cujpegxl_input& input,
+                                                const cujpegxl_config& config) {
+    const std::optional<cujpegxl::InputFormat> format{input_format(input.format)};
+    const std::optional<cujpegxl::YcbcrMatrix> matrix{ycbcr_matrix(input.matrix)};
+    const std::optional<cujpegxl::YcbcrRange> range{ycbcr_range(input.range)};
+    const std::optional<cujpegxl::ChromaSiting> siting{chroma_siting(input.siting)};
+    if (!format || !matrix || !range || !siting) {
+        return std::nullopt;
+    }
+    cujpegxl::InputImage image{.format = *format,
+                               .width = config.width,
+                               .height = config.height,
+                               .matrix = *matrix,
+                               .range = *range,
+                               .siting = *siting};
+    const cujpegxl::FormatInfo& info{cujpegxl::format_info(*format)};
+    for (std::size_t p{0}; p < info.plane_count; ++p) {
+        const cujpegxl::PlaneGeometry& geometry{info.planes[p]};
+        const std::size_t pitch{input.pitches[p]};
+        if (input.planes[p] == nullptr || pitch < cujpegxl::row_bytes(geometry, config.width) ||
+            (reinterpret_cast<std::uintptr_t>(input.planes[p]) | pitch) % geometry.alignment != 0) {
+            return std::nullopt;
+        }
+        image.planes[p] = static_cast<const std::uint8_t*>(input.planes[p]);
+        image.pitches[p] = pitch;
+    }
+    return image;
 }
 
 }  // namespace
@@ -127,10 +213,9 @@ cujpegxl_status cujpegxl_encoder_configure(cujpegxl_encoder* encoder,
     return CUJPEGXL_OK;
 }
 
-cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegxl_nv12_input* input,
+cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegxl_input* input,
                                         cujpegxl_output* output) {
-    if (encoder == nullptr || input == nullptr || output == nullptr || output->data == nullptr ||
-        input->luma == nullptr || input->chroma == nullptr) {
+    if (encoder == nullptr || input == nullptr || output == nullptr || output->data == nullptr) {
         return CUJPEGXL_INVALID_ARGUMENT;
     }
     const cujpegxl_config& config{encoder->config};
@@ -138,8 +223,8 @@ cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegx
     if (status != CUJPEGXL_OK) {
         return status;
     }
-    const std::size_t chroma_row_bytes{(std::size_t{config.width} + 1) / 2 * 2};
-    if (input->luma_pitch < config.width || input->chroma_pitch < chroma_row_bytes) {
+    const std::optional<cujpegxl::InputImage> image{input_image(*input, config)};
+    if (!image) {
         return CUJPEGXL_INVALID_ARGUMENT;
     }
     cujpegxl::FrameEncoder& frame_encoder{encoder->frame_encoder};
@@ -148,10 +233,9 @@ cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegx
         return CUJPEGXL_PIPELINE_FULL;
     }
     const cujpegxl::CallerContextGuard context_guard{};
-    if (!frame_encoder.submit(static_cast<const std::uint8_t*>(input->luma), input->luma_pitch,
-                              static_cast<const std::uint8_t*>(input->chroma), input->chroma_pitch,
-                              static_cast<cudaStream_t>(input->stream), config.width, config.height,
-                              config.distance, output->data, output->capacity)) {
+    if (!frame_encoder.submit(*image, static_cast<cudaStream_t>(input->stream),
+                              static_cast<cudaEvent_t>(input->consumed_event), config.distance,
+                              output->data, output->capacity)) {
         return CUJPEGXL_INTERNAL_ERROR;
     }
     encoder->outputs[(encoder->oldest_output + in_flight) % encoder->outputs.size()] = output;

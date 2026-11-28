@@ -51,8 +51,32 @@ public:
     cudaStream_t get() const { return stream_; }
     std::uintptr_t handle() const { return reinterpret_cast<std::uintptr_t>(stream_); }
 
+    // Holds back the work enqueued afterwards by a host callback.
+    void delay(std::uint32_t milliseconds) const {
+        check_cuda(
+            cudaLaunchHostFunc(stream_, sleep_milliseconds,
+                               reinterpret_cast<void*>(static_cast<std::uintptr_t>(milliseconds))));
+    }
+
 private:
     cudaStream_t stream_{nullptr};
+};
+
+class Event {
+public:
+    Event() {
+        check_cuda(cudaSetDevice(DEVICE));
+        check_cuda(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming));
+    }
+    Event(const Event&) = delete;
+    Event& operator=(const Event&) = delete;
+    ~Event() { cudaEventDestroy(event_); }
+
+    std::uintptr_t handle() const { return reinterpret_cast<std::uintptr_t>(event_); }
+    void synchronize() const { check_cuda(cudaEventSynchronize(event_)); }
+
+private:
+    cudaEvent_t event_{nullptr};
 };
 
 struct CudaFree {
@@ -98,9 +122,7 @@ public:
                                     cudaMemcpyHostToDevice));
             return;
         }
-        check_cuda(
-            cudaLaunchHostFunc(stream->get(), sleep_milliseconds,
-                               reinterpret_cast<void*>(static_cast<std::uintptr_t>(delay_ms))));
+        stream->delay(delay_ms);
         check_cuda(cudaMemcpy2DAsync(data_.get(), pitch_, staging_.get(), row_bytes, row_bytes,
                                      rows, cudaMemcpyHostToDevice, stream->get()));
     }
@@ -108,6 +130,13 @@ public:
     DeviceArray& operator=(const DeviceArray&) = delete;
     // The copy may still be pending when the members free its buffers.
     ~DeviceArray() { cudaDeviceSynchronize(); }
+
+    // Returns once written, ordered after no other work.
+    void fill(std::uint8_t value) {
+        const Stream stream{};
+        check_cuda(cudaMemsetAsync(data_.get(), value, pitch_ * shape_[0], stream.get()));
+        check_cuda(cudaStreamSynchronize(stream.get()));
+    }
 
     static nb::object dlpack(nb::pointer_and_handle<DeviceArray> self, const nb::kwargs& kwargs) {
         return self.p->tensor(self.h).attr("__dlpack__")(**kwargs);
@@ -165,12 +194,20 @@ private:
 
 // NOLINTNEXTLINE(performance-unnecessary-value-param): NB_MODULE fixes the parameter type.
 NB_MODULE(device_array, m) {
-    nb::class_<Stream>(m, "Stream").def(nb::init<>()).def_prop_ro("handle", &Stream::handle);
+    nb::class_<Stream>(m, "Stream")
+        .def(nb::init<>())
+        .def_prop_ro("handle", &Stream::handle)
+        .def("delay", &Stream::delay, "milliseconds"_a);
+    nb::class_<Event>(m, "Event")
+        .def(nb::init<>())
+        .def_prop_ro("handle", &Event::handle)
+        .def("synchronize", &Event::synchronize);
 
     nb::class_<DeviceArray>(m, "DeviceArray")
         .def(nb::init<const nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>&,
                       std::optional<std::size_t>, const Stream*, std::uint32_t>(),
              "host"_a, "row_pitch"_a = nb::none(), "stream"_a.none() = nb::none(), "delay_ms"_a = 0)
+        .def("fill", &DeviceArray::fill, "value"_a)
         .def("__dlpack__", &DeviceArray::dlpack)
         .def("__dlpack_device__", &DeviceArray::dlpack_device)
         .def_prop_ro("__cuda_array_interface__", &DeviceArray::cuda_array_interface);

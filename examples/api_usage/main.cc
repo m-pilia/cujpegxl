@@ -73,8 +73,12 @@ int main() {
                       cudaSuccess &&
                   cudaMemset(nv12 + luma_bytes, 128, luma_bytes / 2) == cudaSuccess,
               "cannot write an input frame");
-        const cujpegxl_nv12_input input{nv12, nv12 + luma_bytes, config.width, config.width,
-                                        nullptr};
+        cujpegxl_input input{};
+        input.format = CUJPEGXL_FORMAT_NV12;
+        input.planes[0] = nv12;
+        input.planes[1] = nv12 + luma_bytes;
+        input.pitches[0] = config.width;
+        input.pitches[1] = config.width;
         check(cujpegxl_encoder_submit(encoder, &input, &outputs[frame % PIPELINE_DEPTH]));
     }
     for (std::uint32_t i{0}; i < PIPELINE_DEPTH; ++i) {

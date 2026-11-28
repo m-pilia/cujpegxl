@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <variant>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -15,13 +16,13 @@
 #include "dct_mma_impl.cuh"
 #include "dequant_weight_pairs.h"
 #include "exact_div.cuh"
+#include "frontend_source.cuh"
 #include "gaborish.h"
 #include "gpu_arch.h"
 #include "quant_calibration.h"
 #include "transform_select_impl.cuh"
 #include "vardct_layout.h"
 #include "warp_scan.cuh"
-#include "xyb_impl.cuh"
 
 namespace cujpegxl {
 namespace {
@@ -908,12 +909,13 @@ __global__ void __launch_bounds__(FIELD_THREADS)
     }
 }
 
+// `Source` is a front-end source (frontend_source.h).
+template <typename Source>
 __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPILED_ARCH])
-    frontend_fused_kernel(cudaTextureObject_t luma_tex, cudaTextureObject_t chroma_tex,
-                          std::size_t width, std::size_t height, std::size_t bw, std::size_t bh,
-                          float km0, float km1, float km2, float km3, float mul_pb, float add_pb,
-                          float qgsf, float lambda, __half* __restrict__ coeffs,
-                          std::int8_t* __restrict__ acs, float* __restrict__ adaptive_field,
+    frontend_fused_kernel(Source source, std::size_t bw, std::size_t bh, float km0, float km1,
+                          float km2, float km3, float mul_pb, float add_pb, float qgsf,
+                          float lambda, __half* __restrict__ coeffs, std::int8_t* __restrict__ acs,
+                          float* __restrict__ adaptive_field,
                           std::uint32_t* __restrict__ field_histogram) {
     extern __shared__ __align__(16) unsigned char workspace_bytes[];
     float* workspace{reinterpret_cast<float*>(workspace_bytes)};
@@ -938,46 +940,34 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     // Load the padded tile and compute XYB into shared memory. Lane x of warp w
     // converts tile column x of padded rows w, w + 8, ..., and thread
     // t < HALO_COLUMN_SAMPLES halo column t % (2 * HALO) (the left ones first)
-    // of padded row t / (2 * HALO). The pixels outside the image take the
-    // nearest edge pixel's samples: the luma texture's clamp addressing selects
-    // it, and the chroma coordinates of the pixels before the image filter the
-    // same clamped texels as the first pixel's, while those past it are clamped
-    // to the last pixel's (for odd dimensions they would filter differently).
+    // of padded row t / (2 * HALO).
+    using Coordinate = typename Source::Coordinate;
     const int gx0{static_cast<int>(tbx0) * 8 - HALO};
     const int gy0{static_cast<int>(tby0) * 8 - HALO};
-    const float chroma_x_max{fmaf(static_cast<float>(width - 1), 0.5f, 0.25f)};
-    const float chroma_y_max{fmaf(static_cast<float>(height - 1), 0.5f, 0.25f)};
-    const auto load_sample = [&](int i, float gx, float gy) {
-        // Point sampling at an integral coordinate reads that texel.
-        const float yv{tex2D<float>(luma_tex, gx, gy)};
-        // The pixel centre in chroma texels, (g + 0.5) / 2 in one rounding.
-        const float2 c{tex2D<float2>(chroma_tex, fminf(fmaf(gx, 0.5f, 0.25f), chroma_x_max),
-                                     fminf(fmaf(gy, 0.5f, 0.25f), chroma_y_max))};
-        float xo{};
-        float yo{};
-        float bo{};
-        nv12_pixel_to_xyb(yv, c.x, c.y, xo, yo, bo);
-        sh_y[i] = yo;
+    const auto load_sample = [&](int i, Coordinate gx, Coordinate gy) {
+        const float3 xyb{source.xyb(gx, gy)};
+        sh_y[i] = xyb.y;
         if constexpr (HALF2_FRONTEND) {
-            raw_xb[i] = __floats2half2_rn(xo, bo);
+            raw_xb[i] = __floats2half2_rn(xyb.x, xyb.z);
         } else {
-            raw_x[i] = xo;
-            raw_b[i] = bo;
+            raw_x[i] = xyb.x;
+            raw_b[i] = xyb.z;
         }
     };
     if (tid < HALO_COLUMN_SAMPLES) {
         const int c{tid % (2 * HALO)};
         const int x{c < HALO ? c : TILE_PX + c};
         const int y{tid / (2 * HALO)};
-        load_sample(y * PAD + x, static_cast<float>(gx0 + x), static_cast<float>(gy0 + y));
+        load_sample(y * PAD + x, static_cast<Coordinate>(gx0 + x),
+                    static_cast<Coordinate>(gy0 + y));
     }
     // The steps over the rows that every warp converts carry no bounds check, so
-    // that the compiler issues their texture fetches ahead of the conversions.
-    // Integral floats this small add exactly.
+    // that the compiler issues their fetches ahead of the conversions. Integral
+    // floats this small add exactly.
     constexpr int ROWS_PER_STEP{FRONTEND_THREADS / 32};
     constexpr int FULL_STEPS{PAD / ROWS_PER_STEP};
-    const float gx{static_cast<float>(gx0 + HALO + lane)};
-    float gy{static_cast<float>(gy0 + warp)};
+    const Coordinate gx{static_cast<Coordinate>(gx0 + HALO + lane)};
+    Coordinate gy{static_cast<Coordinate>(gy0 + warp)};
 #pragma unroll
     for (int k{0}; k < FULL_STEPS; ++k) {
         load_sample((warp + k * ROWS_PER_STEP) * PAD + HALO + lane, gx, gy);
@@ -1151,69 +1141,7 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
 
 }  // namespace
 
-Nv12Textures::Nv12Textures(const std::uint8_t* luma, std::size_t luma_pitch,
-                           const std::uint8_t* chroma, std::size_t chroma_pitch, std::size_t width,
-                           std::size_t height, cudaStream_t stream)
-    : stream_{stream} {
-    cudaResourceDesc luma_resource{};
-    luma_resource.resType = cudaResourceTypePitch2D;
-    luma_resource.res.pitch2D.devPtr = const_cast<std::uint8_t*>(luma);
-    luma_resource.res.pitch2D.desc = cudaCreateChannelDesc<unsigned char>();
-    luma_resource.res.pitch2D.width = width;
-    luma_resource.res.pitch2D.height = height;
-    luma_resource.res.pitch2D.pitchInBytes = luma_pitch;
-
-    cudaTextureDesc luma_texture{};
-    luma_texture.addressMode[0] = cudaAddressModeClamp;
-    luma_texture.addressMode[1] = cudaAddressModeClamp;
-    luma_texture.filterMode = cudaFilterModePoint;
-    luma_texture.readMode = cudaReadModeNormalizedFloat;
-    luma_texture.normalizedCoords = 0;
-
-    cudaResourceDesc chroma_resource{};
-    chroma_resource.resType = cudaResourceTypePitch2D;
-    chroma_resource.res.pitch2D.devPtr = const_cast<std::uint8_t*>(chroma);
-    chroma_resource.res.pitch2D.desc = cudaCreateChannelDesc<uchar2>();
-    chroma_resource.res.pitch2D.width = (width + 1) / 2;
-    chroma_resource.res.pitch2D.height = (height + 1) / 2;
-    chroma_resource.res.pitch2D.pitchInBytes = chroma_pitch;
-
-    cudaTextureDesc chroma_texture{};
-    chroma_texture.addressMode[0] = cudaAddressModeClamp;
-    chroma_texture.addressMode[1] = cudaAddressModeClamp;
-    chroma_texture.filterMode = cudaFilterModeLinear;
-    chroma_texture.readMode = cudaReadModeNormalizedFloat;
-    chroma_texture.normalizedCoords = 0;
-
-    if (cudaEventCreateWithFlags(&released_, cudaEventDisableTiming | cudaEventBlockingSync) !=
-        cudaSuccess) {
-        released_ = nullptr;
-        return;
-    }
-    if (cudaCreateTextureObject(&luma_, &luma_resource, &luma_texture, nullptr) != cudaSuccess) {
-        return;
-    }
-    if (cudaCreateTextureObject(&chroma_, &chroma_resource, &chroma_texture, nullptr) !=
-        cudaSuccess) {
-        cudaDestroyTextureObject(luma_);
-        return;
-    }
-    valid_ = true;
-}
-
-Nv12Textures::~Nv12Textures() {
-    if (valid_) {
-        cudaEventRecord(released_, stream_);
-        cudaEventSynchronize(released_);
-        cudaDestroyTextureObject(chroma_);
-        cudaDestroyTextureObject(luma_);
-    }
-    if (released_ != nullptr) {
-        cudaEventDestroy(released_);
-    }
-}
-
-bool encode_frontend(const Nv12Textures& image, std::size_t width, std::size_t height,
+bool encode_frontend(const FrontendSource& source, std::size_t width, std::size_t height,
                      float distance, __half* coeffs, std::int8_t* acs, float* adaptive_field,
                      std::uint32_t* field_histogram, std::int32_t* quant_field,
                      QuantCalibration* calibration, cudaStream_t stream) {
@@ -1255,10 +1183,6 @@ bool encode_frontend(const Nv12Textures& image, std::size_t width, std::size_t h
     km2 *= norm;
     km3 *= norm;
 
-    if (!image.valid()) {
-        return false;
-    }
-
     if (cudaMemsetAsync(field_histogram, 0, ADAPTIVE_FIELD_BINS * sizeof(std::uint32_t), stream) !=
         cudaSuccess) {
         return false;
@@ -1266,9 +1190,13 @@ bool encode_frontend(const Nv12Textures& image, std::size_t width, std::size_t h
     const dim3 block{FRONTEND_THREADS};
     const dim3 grid{static_cast<unsigned int>((bw + TB - 1) / TB),
                     static_cast<unsigned int>((bh + TB - 1) / TB)};
-    frontend_fused_kernel<<<grid, block, WORKSPACE_BYTES, stream>>>(
-        image.luma(), image.chroma(), width, height, bw, bh, km0, km1, km2, km3, mul_pb, add_pb,
-        qgsf, lambda, coeffs, acs, adaptive_field, field_histogram);
+    std::visit(
+        [&](const auto& image) {
+            frontend_fused_kernel<<<grid, block, WORKSPACE_BYTES, stream>>>(
+                image, bw, bh, km0, km1, km2, km3, mul_pb, add_pb, qgsf, lambda, coeffs, acs,
+                adaptive_field, field_histogram);
+        },
+        source);
     calibrate_field_kernel<<<1, CALIBRATE_THREADS, 0, stream>>>(field_histogram, quant_dc_float,
                                                                 calibration);
     quantize_field_kernel<<<(blocks + FIELD_THREADS - 1) / FIELD_THREADS, FIELD_THREADS, 0,

@@ -47,6 +47,7 @@
 
 #include "src/device_support.h"
 #include "src/frame_encoder.h"
+#include "src/input_format.h"
 #include "src/worker_pool.h"
 #include "tools/benchmark/benchmark_stats.h"
 #include "tools/benchmark/nvjpeg_encoder.h"
@@ -399,8 +400,12 @@ int run(int argc, char** argv) {
             const BenchImage& img{images[f % images.size()]};
             submitted[f] = std::chrono::steady_clock::now();
             ranges[f % depth] = nvtxRangeStartA("cujpegxl_encode");
-            if (!encoder.submit(img.d_luma, args.width, img.d_chroma, args.width, nullptr,
-                                args.width, args.height, args.distance, outputs[f % depth].data(),
+            const cujpegxl::InputImage image{.format = cujpegxl::InputFormat::NV12,
+                                             .width = args.width,
+                                             .height = args.height,
+                                             .planes = {img.d_luma, img.d_chroma},
+                                             .pitches = {args.width, args.width}};
+            if (!encoder.submit(image, nullptr, nullptr, args.distance, outputs[f % depth].data(),
                                 outputs[f % depth].size())) {
                 die("cujpegxl submit failed");
             }

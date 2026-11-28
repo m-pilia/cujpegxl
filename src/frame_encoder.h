@@ -11,6 +11,7 @@
 #include <cuda_runtime_api.h>
 
 #include "gpu_arch.h"
+#include "input_format.h"
 
 namespace cujpegxl {
 
@@ -59,19 +60,21 @@ public:
     std::size_t pipeline_depth() const;
     std::size_t in_flight() const;
 
-    // Starts encoding a device-resident NV12 image into the `.jxl` file written
-    // to the host buffer `out_file` of `out_capacity` bytes. Requires
-    // in_flight() < pipeline_depth(). The image must stay unchanged and
-    // `out_file` valid until the frame is received. False, with the frame not
-    // in flight, on a CUDA error or for a single-AC-group frame.
+    // Starts encoding `image` into the `.jxl` file written to the host buffer
+    // `out_file` of `out_capacity` bytes. Requires in_flight() < pipeline_depth()
+    // and the plane alignments of the format (see PlaneGeometry). `out_file`
+    // must stay valid until the frame is received, and the image unchanged until
+    // `input_consumed` (an event of the encoder's device, recorded right after
+    // the encoder's last read of the image) completes, or until the frame is
+    // received if it is null. False, with the frame not in flight, on a CUDA
+    // error or for a single-AC-group frame.
     //
-    // `luma`/`chroma` are device addresses (see nv12_to_xyb). The planes are read
-    // through textures, which require 32-byte-aligned row pitches; a plane whose
-    // pitch is not aligned is first copied into an aligned buffer. The image is read after the
-    // work enqueued on `input_stream`, a stream of the encoder's device, before
-    // the call. `distance` drives quantization. The chroma plane holds
-    // (width+1)/2 pairs per row over (height+1)/2 rows. Single-AC-group frames
-    // use the combined-section layout and are not handled here.
+    // The image is read after the work enqueued on `input_stream`, a stream of
+    // the encoder's device, before the call. The semi-planar formats are read
+    // through textures, which require 32-byte-aligned row pitches; a plane
+    // whose pitch is not aligned is first copied into an aligned buffer.
+    // `distance` drives quantization. Single-AC-group frames use the
+    // combined-section layout and are not handled here.
     //
     // The device runs the transform selection, chroma-from-luma estimate,
     // residual+quantize, codes the DcGroups and tokenizes the AC groups; the
@@ -80,10 +83,9 @@ public:
     // assembles the headers, TOC and sections in `out_file`. The output does
     // not depend on the number of worker threads, the pipeline depth or the
     // other frames in flight.
-    [[nodiscard]] bool submit(const std::uint8_t* luma, std::size_t luma_pitch,
-                              const std::uint8_t* chroma, std::size_t chroma_pitch,
-                              cudaStream_t input_stream, std::size_t width, std::size_t height,
-                              float distance, std::uint8_t* out_file, std::size_t out_capacity);
+    [[nodiscard]] bool submit(const InputImage& image, cudaStream_t input_stream,
+                              cudaEvent_t input_consumed, float distance, std::uint8_t* out_file,
+                              std::size_t out_capacity);
 
     // Waits for the oldest frame in flight and returns its result. Requires
     // in_flight() > 0. The file size is known before the first write to

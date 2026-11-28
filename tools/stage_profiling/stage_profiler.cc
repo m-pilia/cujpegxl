@@ -51,6 +51,8 @@
 #include "src/frame_encoder.h"
 #include "src/frontend_fused.h"
 #include "src/frontend_quantize.h"
+#include "src/frontend_source.h"
+#include "src/input_format.h"
 #include "src/prefix_build.h"
 #include "src/quant_calibration.h"
 #include "src/vardct_layout.h"
@@ -275,9 +277,14 @@ int main(int argc, char** argv) {
 
         // Front-end sub-stages, in FrameEncoder order.
         timed(s_fe, record, [&] {
-            const Nv12Textures image{d_luma, width, d_chroma, width, width, height, nullptr};
-            encode_frontend(image, width, height, args.distance, d_coeffs, d_acs, d_adaptive_field,
-                            d_field_histogram, d_qf, d_calibration, nullptr);
+            const FrontendInput input{InputImage{.format = InputFormat::NV12,
+                                                 .width = width,
+                                                 .height = height,
+                                                 .planes = {d_luma, d_chroma},
+                                                 .pitches = {width, width}},
+                                      nullptr};
+            encode_frontend(input.source(), width, height, args.distance, d_coeffs, d_acs,
+                            d_adaptive_field, d_field_histogram, d_qf, d_calibration, nullptr);
         });
         timed(s_qz, record, [&] {
             quantize_residual(d_coeffs, d_acs, d_qf, d_calibration, width, height, d_mx, d_mb,
