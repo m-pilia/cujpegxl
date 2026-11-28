@@ -14,9 +14,10 @@ enum class DeviceSupport : std::uint8_t { SUPPORTED, NO_DEVICE, UNSUPPORTED };
 
 struct DeviceQuery {
     DeviceSupport support{DeviceSupport::NO_DEVICE};
-    // The tuning of the code image the driver runs on the device; meaningful
-    // only when SUPPORTED.
+    // The tuning and fp16_math of the code image the driver runs on the device;
+    // meaningful only when SUPPORTED.
     GpuArch arch{GpuArch::DEFAULT};
+    bool fp16_math{false};
 };
 
 // UNSUPPORTED when the library holds no code image that can run on the device

@@ -100,14 +100,37 @@ with cujpegxl.Encoder(3840, 2160, distance=1.0, pipeline_depth=2) as encoder:
         file.write(encoder.receive())
 ```
 
+## Supported architectures
+
+cujpegxl can be built for a broad range of GPUs, targeting both x86_64 and aarch64. However, performance is currently not fine-tuned for all individual architectures, with focus being primarily on Tegra, and architecture-specific optimizations for different GPU families will be progressively expanded.
+
+The Python wheels include SASS for the following GPU architectures, and PTX that can be used by other GPU families not in the list.
+
+| Architecture | Compute capability | Example GPUs |
+|---|---|---|
+| Pascal | 6.1 | GTX 10xx |
+| Turing | 7.5 | RTX 20xx, GTX 16xx, T4 |
+| Ampere | 8.0, 8.6, 8.7 | A100, RTX 30xx, A10, Jetson Orin |
+| Ada | 8.9 | RTX 40xx, L4, L40 |
+| Hopper | 9.0 | H100, H200 |
+| Blackwell | 10.0, 10.3, 12.0, 12.1 | B200, B300, RTX 50xx, GB10 |
+
 ### Build system integration
 
 See examples for integration in Bazel ([examples/bazel_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/bazel_consumer)) and CMake ([examples/cmake_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/cmake_consumer)) projects.
 
-Target CUDA architecture(s) can be specified with the `--@rules_cuda//cuda:archs` flag, e.g.:
+Source builds must set the target CUDA architecture(s) with the `--@rules_cuda//cuda:archs` flag; any build of CUDA code fails without it.
+
+Example:
 
 ```sh
 bazelisk build //... '--@rules_cuda//cuda:archs=sm_86;sm_89'
+```
+
+The flag can also be set locally for a project in a `.bazelrc.user` file at the repository root:
+
+```
+build --@rules_cuda//cuda:archs=sm_86;sm_89
 ```
 
 Example toolchain integrations for hermetic cross-compilation targeting Tegra T234 on JetPack 6.2 (CUDA 12.6) and 7.2 (CUDA 13.2) are provided for illustrative purpose:

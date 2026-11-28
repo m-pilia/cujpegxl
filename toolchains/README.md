@@ -40,24 +40,27 @@ target Jetson.
 
 ## CUDA
 
-The root module declares two CUDA releases behind the common `@cuda` labels, with
+The root module declares three CUDA releases behind the common `@cuda` labels, with
 the manifests and component archives pinned by checksum:
 
 | Release | Used by | Target redistribution |
 | --- | --- | --- |
-| 12.6.3 | Native, JetPack 6.2 | `linux-x86_64`, Jetson `linux-aarch64` |
+| 12.9.2 | Native | `linux-x86_64` |
+| 12.6.3 | JetPack 6.2 | `linux-x86_64`, Jetson `linux-aarch64` |
 | 13.2.1 | JetPack 7.2 | `linux-sbsa` |
 
-CUDA 13 no longer supports `sm_61`, so native builds stay on 12.6.3. NVIDIA
-publishes no `linux-aarch64` redistribution from CUDA 13 on; JetPack 7.2 builds
-use the `linux-sbsa` target components.
+CUDA 13 no longer supports `sm_61`, so native builds use 12.9.2, the last
+release targeting both `sm_61` and `sm_120`. NVIDIA publishes no
+`linux-aarch64` redistribution from CUDA 13 on; JetPack 7.2 builds use the
+`linux-sbsa` target components.
 
 `--@rules_cuda//cuda:version` selects the release. Without it, rules_cuda would
-use the highest declared release, so `.bazelrc` sets 12.6.3 for all builds and
-`--config=jetson_jp72` overrides it with 13.2.1. On AArch64,
-`--@rules_cuda//cuda:aarch64` chooses between `linux-aarch64` (`jetson_jp62`)
-and `linux-sbsa` (`jetson_jp72`). Existing `@cuda` library labels select the
-components of the configured release and target platform.
+use the highest declared release, so `.bazelrc` sets 12.9.2 for all builds and
+the Jetson configs override it with 12.6.3 (`jetson_jp62`) and 13.2.1
+(`jetson_jp72`). On AArch64, `--@rules_cuda//cuda:aarch64` chooses between
+`linux-aarch64` (`jetson_jp62`) and `linux-sbsa` (`jetson_jp72`). Existing
+`@cuda` library labels select the components of the configured release and
+target platform.
 
 CUDA code is compiled by the registered Clang 23.1.6 C++ compiler with the
 release's x86_64 CUDA executables. Jetson builds use ARM64 runtime libraries and
@@ -89,8 +92,8 @@ provide the system C/C++ libraries and NVIDIA driver. NVIDIA ships no CUDA 13
 nvJPEG for Tegra, so the JetPack 7.2 benchmark links the `linux-sbsa` nvJPEG,
 which is not supported on the device; its nvJPEG comparison is not run there.
 
-Native builds continue to select x86_64 libraries and the configured
-`sm_61;sm_87` GPU architectures, preserving their shared nvJPEG and NVTX linkage.
+Native builds continue to select x86_64 libraries and the GPU architectures set
+with `--@rules_cuda//cuda:archs`, preserving their shared nvJPEG linkage.
 
 Check each Jetson benchmark's architecture, absence of CUDA/NVTX shared-library
 dependencies, and absence of RPATH/RUNPATH on an x86_64 worker without a GPU:

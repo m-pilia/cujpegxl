@@ -37,4 +37,5 @@ cuda_test(
     srcs = ["cuda_toolchain_test.cu"],
     hdrs = [":generated_header"],
     tags = ["gpu"],
+    deps = ["//toolchains/cuda:archs_check"],
 )

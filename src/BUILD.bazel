@@ -22,6 +22,7 @@ cuda_library(
     srcs = ["caller_context.cu"],
     hdrs = ["caller_context.h"],
     copts = RUNTIME_COPTS,
+    deps = ["//toolchains/cuda:archs_check"],
 )
 
 cuda_library(
@@ -29,7 +30,10 @@ cuda_library(
     srcs = ["device_support.cu"],
     hdrs = ["device_support.h"],
     copts = RUNTIME_COPTS,
-    deps = [":gpu_arch"],
+    deps = [
+        ":gpu_arch",
+        "//toolchains/cuda:archs_check",
+    ],
 )
 
 cc_library(
@@ -54,6 +58,7 @@ cuda_library(
     deps = [
         ":input_format",
         ":xyb_impl",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -68,6 +73,7 @@ cuda_library(
     deps = [
         ":frontend_source",
         ":input_format",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -77,7 +83,10 @@ cuda_library(
     srcs = ["xyb_math_check.cu"],
     hdrs = ["xyb_math_check.h"],
     copts = RUNTIME_COPTS,
-    deps = [":xyb_impl"],
+    deps = [
+        ":xyb_impl",
+        "//toolchains/cuda:archs_check",
+    ],
 )
 
 cc_test(
@@ -109,6 +118,7 @@ cuda_library(
     deps = [
         ":dct_mma_impl",
         ":gpu_arch",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -258,6 +268,7 @@ cuda_library(
         ":quant_consts",
         ":round_to_int",
         ":vardct_layout",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -294,6 +305,7 @@ cuda_library(
         ":dump_io",
         ":input_format",
         ":xyb",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -312,6 +324,7 @@ cuda_library(
     deps = [
         ":dct_impl",
         ":dump_io",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -363,6 +376,7 @@ cuda_library(
         ":transform_select_impl",
         ":vardct_layout",
         ":warp_scan",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -393,6 +407,7 @@ cuda_library(
         ":gpu_arch",
         ":vardct_layout",
         ":warp_scan",
+        "//toolchains/cuda:archs_check",
         "//src/bitstream",
     ],
 )
@@ -409,6 +424,7 @@ cuda_library(
         ":device_support",
         ":entropy",
         ":vardct_layout",
+        "//toolchains/cuda:archs_check",
     ],
 )
 
@@ -437,6 +453,7 @@ cuda_library(
         ":dc_predict",
         ":vardct_layout",
         ":warp_scan",
+        "//toolchains/cuda:archs_check",
         "//src/bitstream",
     ],
 )
@@ -484,6 +501,7 @@ cuda_library(
         ":quant_consts",
         ":vardct_layout",
         ":worker_pool",
+        "//toolchains/cuda:archs_check",
         "//src/bitstream",
         "//src/bitstream:frame_assembly",
     ],
@@ -511,6 +529,7 @@ cuda_library(
     hdrs = ["dc_entropy_roundtrip.h"],
     deps = [
         ":entropy",
+        "//toolchains/cuda:archs_check",
         "//tools/bitstream:vardct_frame",
     ],
 )

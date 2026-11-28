@@ -32,7 +32,7 @@ __global__ void __launch_bounds__(64)
         x[(i / 32) * STRIDE + i % 32] = tiles[base + i];
     }
     __syncthreads();
-    if constexpr (COMPILED_ARCH == GpuArch::SM87) {
+    if constexpr (COMPILED_FP16_MATH) {
         const int w{static_cast<int>(threadIdx.x) / 32};
         const int lane{static_cast<int>(threadIdx.x) % 32};
         std::uint32_t u[2][4];
@@ -55,7 +55,7 @@ __global__ void __launch_bounds__(32)
         x[(i / 16) * REGION_STRIDE + i % 16] = regions[base + i];
     }
     __syncwarp();
-    if constexpr (COMPILED_ARCH == GpuArch::SM87) {
+    if constexpr (COMPILED_FP16_MATH) {
         float y[8];
         region_mma(REGION_BASES[n == 16 ? 0 : 1], n, x, REGION_STRIDE, lane, y);
 #pragma unroll
