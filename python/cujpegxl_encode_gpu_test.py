@@ -9,7 +9,6 @@ import unittest
 import numpy as np
 
 import cujpegxl
-import determinism_runner as dr
 import device_array as da
 
 EVEN = (512, 512)
@@ -135,10 +134,9 @@ class EncodeTest(unittest.TestCase):
         runs = []
         for _ in range(2):
             with cujpegxl.Encoder(*EVEN) as encoder:
-                runs.append(dr.RunArtifact(data=encoder.encode(luma, chroma)))
-        self.assertTrue(runs[0].data.startswith(JXL_CONTAINER_PREFIX))
-        result = dr.compare(*runs)
-        self.assertTrue(result.identical, msg=f"first diff at {result.first_diff_offset}")
+                runs.append(encoder.encode(luma, chroma))
+        self.assertTrue(runs[0].startswith(JXL_CONTAINER_PREFIX))
+        self.assertEqual(runs[0], runs[1])
 
     def test_input_layouts_encode_identically(self):
         with cujpegxl.Encoder(*EVEN) as encoder:
