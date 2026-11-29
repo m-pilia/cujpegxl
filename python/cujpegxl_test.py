@@ -8,8 +8,8 @@ import cujpegxl
 
 class CujpegxlTest(unittest.TestCase):
     def test_api_version(self):
-        self.assertEqual(cujpegxl.api_version(), 6)
-        self.assertEqual(cujpegxl.API_VERSION, 6)
+        self.assertEqual(cujpegxl.api_version(), 7)
+        self.assertEqual(cujpegxl.API_VERSION, 7)
 
     def test_encoder_api_is_exposed(self):
         for name in ("configure", "submit", "receive", "encode", "close", "pipeline_depth",

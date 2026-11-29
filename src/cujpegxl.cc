@@ -233,8 +233,7 @@ cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegx
         return CUJPEGXL_PIPELINE_FULL;
     }
     const cujpegxl::CallerContextGuard context_guard{};
-    if (!frame_encoder.submit(*image, static_cast<cudaStream_t>(input->stream),
-                              static_cast<cudaEvent_t>(input->consumed_event), config.distance,
+    if (!frame_encoder.submit(*image, input->stream, input->consumed_event, config.distance,
                               output->data, output->capacity)) {
         return CUJPEGXL_INTERNAL_ERROR;
     }

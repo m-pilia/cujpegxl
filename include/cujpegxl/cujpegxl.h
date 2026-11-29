@@ -6,9 +6,8 @@
 
 /* Public C ABI for the cujpegxl encoder.
  *
- * This header is deliberately free of any CUDA types or includes so that
- * non-CUDA consumers can compile and link against the shared library without a
- * CUDA toolkit. */
+ * This header deliberately includes no CUDA header so that non-CUDA consumers
+ * can compile and link against the shared library without a CUDA toolkit. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -21,7 +20,12 @@ extern "C" {
  * intentionally diverge from the C++ naming rules. */
 /* NOLINTBEGIN(modernize-use-using,readability-identifier-naming) */
 
-#define CUJPEGXL_API_VERSION 6u
+#define CUJPEGXL_API_VERSION 7u
+
+/* Forward-declaration of CUDA interface types to keep the header usable without
+ * a CUDA toolkit. */
+struct CUstream_st;
+struct CUevent_st;
 
 typedef enum cujpegxl_status {
     CUJPEGXL_OK = 0,
@@ -103,8 +107,8 @@ typedef struct cujpegxl_input {
     cujpegxl_ycbcr_matrix matrix;
     cujpegxl_ycbcr_range range;
     cujpegxl_chroma_siting siting;
-    void* stream;
-    void* consumed_event;
+    struct CUstream_st* stream;
+    struct CUevent_st* consumed_event;
 } cujpegxl_input;
 
 typedef struct cujpegxl_output {

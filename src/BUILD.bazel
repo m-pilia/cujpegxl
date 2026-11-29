@@ -563,6 +563,13 @@ cc_library(
 )
 
 cc_test(
+    name = "cujpegxl_c_consumer_test",
+    srcs = ["cujpegxl_c_consumer_test.c"],
+    dynamic_deps = ["//:cujpegxl"],
+    deps = ["//:cujpegxl_headers"],
+)
+
+cc_test(
     name = "cujpegxl_encode_gpu_test",
     srcs = ["cujpegxl_encode_gpu_test.cc"],
     tags = ["gpu"],

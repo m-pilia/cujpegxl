@@ -548,7 +548,7 @@ private:
         input.range = settings.range;
         input.siting = settings.siting;
         input.stream = stream;
-        input.consumed_event = reinterpret_cast<void*>(settings.consumed_event.value_or(0));
+        input.consumed_event = reinterpret_cast<cudaEvent_t>(settings.consumed_event.value_or(0));
         for (std::size_t p{0}; p < planes.size(); ++p) {
             const auto [data, pitch]{device_plane(planes[p], slot.uploads[p], stream)};
             input.planes[p] = data;
