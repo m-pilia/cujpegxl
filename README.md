@@ -1,6 +1,6 @@
 # cujpegxl - GPU CUDA-accelerated JPEG XL encoder
 
-![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/master/doc/logo.svg)
+![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/65c6b39a757c71d6282ca5fe59cf995d08d387e0/doc/logo.svg)
 
 [![CI](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml/badge.svg)](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml)
 
@@ -26,7 +26,7 @@ Maximum throughput can be achieved by pipelining multiple frames. Optimal pipeli
 
 Quality is close to libjxl. Some algorithmic approximations trade off a small amount of quality and compression rate in exchange for speed.
 
-![ssimulacra2](https://media.githubusercontent.com/media/m-pilia/cujpegxl/master/doc/2026-11-26_ssimulacra2.png)
+![ssimulacra2](https://media.githubusercontent.com/media/m-pilia/cujpegxl/d6554c6df8cd021bd63cbdecf849cecd5396ae38/doc/2026-11-26_ssimulacra2.png)
 
 The results above can be reproduced with the 100-image subset of `//eval_dataset` at 2160p resolution (`bazelisk run //eval_dataset:prepare_dataset -- --resolution 2160p --limit 100 ...`). See [Evaluation tools](#evaluation-tools) below for details.
 
@@ -226,7 +226,7 @@ JPEG and JPEG XL are trademarks of their respective owners. cujpegxl is an indep
 
 ## License
 
-The cujpegxl software is made available under a [BSD-3-Clause license](https://raw.githubusercontent.com/m-pilia/cujpegxl/c369abf5f4436c51bab95635b6ac3ca4ad2a7244/LICENSE?token=GHSAT0AAAAAAD7IWYDCTWYTLNESHJQFQP5S2UFY2GA).
+The cujpegxl software is made available under a [BSD-3-Clause license](https://github.com/m-pilia/cujpegxl/blob/c369abf5f4436c51bab95635b6ac3ca4ad2a7244/LICENSE).
 
 This software is a [derivative work](https://en.wikipedia.org/wiki/Derivative_work) of [libjxl](https://github.com/libjxl/libjxl), the reference JPEG XL implementation, which is made available by its authors [under the same license type](https://github.com/libjxl/libjxl/blob/bdde644b94c125a15e532b2572b96306371a7d4e/LICENSE).
 
