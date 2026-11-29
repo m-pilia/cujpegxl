@@ -69,17 +69,33 @@ jobs:
         working-directory: examples/bazel_consumer
         run: bazelisk run //:consumer
 
-      - name: Build Jetson JetPack 6.2 CMake install tree
-        run: bazelisk build --config=jetson_jp62 //packaging:install_tree
-
       - name: Build Jetson JetPack 6.2 encode_bench
         run: bazelisk build --config=jetson_jp62 //tools/benchmark:encode_bench
 
-      - name: Build Jetson JetPack 7.2 CMake install tree
-        run: bazelisk build --config=jetson_jp72 //packaging:install_tree
-
       - name: Build Jetson JetPack 7.2 encode_bench
         run: bazelisk build --config=jetson_jp72 //tools/benchmark:encode_bench
+
+      - name: Build the release install trees
+        run: |
+          version=$(cat .cujpegxl_version)
+          mkdir -p "$RUNNER_TEMP/release"
+          build_release_install_tree() {
+            local name=$1
+            shift
+            bazelisk build "$@" //packaging:release_install_tree
+            cp "$(bazelisk cquery "$@" --output=files //packaging:release_install_tree)" \
+              "$RUNNER_TEMP/release/cujpegxl-$version-$name.tar.gz"
+          }
+          build_release_install_tree manylinux_2_28_x86_64
+          build_release_install_tree jetson_jp62_aarch64 --config=jetson_jp62
+          build_release_install_tree jetson_jp72_aarch64 --config=jetson_jp72
+
+      - name: Upload the release install trees
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-install-trees
+          path: ${{ runner.temp }}/release/*.tar.gz
+          if-no-files-found: error
 
       - name: Build and test the wheel
         run: |
@@ -143,3 +159,54 @@ jobs:
       - name: Upload to PyPI
         if: steps.pypi.outputs.published == 'false'
         run: pipx run --spec twine==7.0.0 twine upload --non-interactive "$RUNNER_TEMP"/dist/*.whl
+
+  release:
+    name: Publish the GitHub release
+    needs: bazel
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check whether the release exists
+        id: release
+        run: |
+          version=$(cat .cujpegxl_version)
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v$version")
+          case "$status" in
+            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected GitHub API response status $status" >&2; exit 1 ;;
+          esac
+
+      - name: Download the release install trees
+        if: steps.release.outputs.published == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-install-trees
+          path: ${{ runner.temp }}/release
+
+      - name: Download the wheel
+        if: steps.release.outputs.published == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: ${{ runner.temp }}/release
+
+      - name: Create the release
+        if: steps.release.outputs.published == 'false'
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          sha256sum -- * > SHA256SUMS
+          gh release create "${{ steps.release.outputs.tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --generate-notes \
+            *

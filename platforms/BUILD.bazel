@@ -48,6 +48,15 @@ config_setting(
     ],
 )
 
+config_setting(
+    name = "is_manylinux_2_28_x86_64",
+    constraint_values = [
+        ":manylinux_2_28",
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
+
 platform(
     name = "linux_x86_64",
     constraint_values = [

@@ -8,6 +8,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@cujpegxl_version//:version.bzl", "VERSION")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load(":release.bzl", "release_install_tree")
 
 SOVERSION = "1"
 
@@ -80,6 +81,7 @@ copy_file(
         "//platforms:is_jetson_jp62": "THIRD_PARTY_NOTICES_jetson",
         "//platforms:is_jetson_jp72": "THIRD_PARTY_NOTICES_jetson",
         "//platforms:is_linux_x86_64": "THIRD_PARTY_NOTICES_x86_64",
+        "//platforms:is_manylinux_2_28_x86_64": "THIRD_PARTY_NOTICES_manylinux_2_28_x86_64",
     }),
     out = "THIRD_PARTY_NOTICES",
 )
@@ -109,6 +111,15 @@ pkg_files(
     prefix = "share/licenses/cujpegxl/gcc",
 )
 
+pkg_files(
+    name = "pkg_manylinux_gcc_licenses",
+    srcs = [
+        "@manylinux_2_28_sysroot//sysroot:usr/share/common-licenses/GPL-3",
+        "@manylinux_2_28_sysroot//sysroot:usr/share/doc/libstdc++6/copyright",
+    ],
+    prefix = "share/licenses/cujpegxl/gcc",
+)
+
 pkg_tar(
     name = "install_tree",
     srcs = [
@@ -123,9 +134,16 @@ pkg_tar(
         "//platforms:is_jetson_jp62": [],
         "//platforms:is_jetson_jp72": [],
         "//platforms:is_linux_x86_64": [":pkg_gcc_licenses"],
+        "//platforms:is_manylinux_2_28_x86_64": [":pkg_manylinux_gcc_licenses"],
     }),
     extension = "tar.gz",
     visibility = ["//visibility:public"],
+)
+
+release_install_tree(
+    name = "release_install_tree",
+    install_tree = ":install_tree",
+    tags = ["manual"],
 )
 
 write_file(

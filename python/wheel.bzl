@@ -1,24 +1,7 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
-def _release_transition_impl(_settings, _attr):
-    return {
-        "//command_line_option:compilation_mode": "opt",
-        "//command_line_option:platforms": str(Label("//platforms:manylinux_2_28_x86_64")),
-        "@nanobind_bazel//:py-limited-api": "cp312",
-        "@rules_cuda//cuda:archs": "sm_61;sm_75;sm_80;sm_86;sm_89;sm_90;sm_100;sm_120",
-    }
-
-_release_transition = transition(
-    implementation = _release_transition_impl,
-    inputs = [],
-    outputs = [
-        "//command_line_option:compilation_mode",
-        "//command_line_option:platforms",
-        "@nanobind_bazel//:py-limited-api",
-        "@rules_cuda//cuda:archs",
-    ],
-)
+load("//packaging:release.bzl", "x86_64_release_transition")
 
 def _release_extension_impl(ctx):
     extension = ctx.file.extension
@@ -46,13 +29,13 @@ release_extension = rule(
         "extension": attr.label(
             mandatory = True,
             allow_single_file = True,
-            cfg = _release_transition,
+            cfg = x86_64_release_transition,
         ),
         "stubgen": attr.label(
             doc = "The extension's nanobind_stubgen target.",
             mandatory = True,
             executable = True,
-            cfg = _release_transition,
+            cfg = x86_64_release_transition,
         ),
     },
 )
