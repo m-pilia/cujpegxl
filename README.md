@@ -1,6 +1,6 @@
 # cujpegxl - GPU CUDA-accelerated JPEG XL encoder
 
-![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/master/doc/logo_light.svg)
+![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/master/doc/logo.svg)
 
 [![CI](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml/badge.svg)](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml)
 
