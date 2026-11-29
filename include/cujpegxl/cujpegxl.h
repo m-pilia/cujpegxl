@@ -114,6 +114,7 @@ typedef struct cujpegxl_output {
 } cujpegxl_output;
 
 uint32_t cujpegxl_api_version(void);
+
 const char* cujpegxl_status_string(cujpegxl_status status);
 
 /* Worst-case codestream size (in bytes) for `config`, so a caller can
@@ -128,9 +129,11 @@ cujpegxl_status cujpegxl_max_output_size(const cujpegxl_config* config, size_t* 
  * library was not built for an architecture that can run on the device. */
 cujpegxl_status cujpegxl_encoder_create(const cujpegxl_config* config, int32_t device_ordinal,
                                         uint32_t pipeline_depth, cujpegxl_encoder** out_encoder);
+
 /* Applies to the frames submitted afterwards. */
 cujpegxl_status cujpegxl_encoder_configure(cujpegxl_encoder* encoder,
                                            const cujpegxl_config* config);
+
 /* Starts encoding `input` into `output->data` (`output->capacity` bytes) and
  * returns without waiting for it; CUJPEGXL_PIPELINE_FULL if `pipeline_depth`
  * frames are in flight, CUJPEGXL_INVALID_ARGUMENT for an unknown format or
@@ -140,6 +143,7 @@ cujpegxl_status cujpegxl_encoder_configure(cujpegxl_encoder* encoder,
  * stay valid until the frame is received. */
 cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegxl_input* input,
                                         cujpegxl_output* output);
+
 /* Waits for the oldest frame in flight and returns its status;
  * CUJPEGXL_PIPELINE_EMPTY if no frame is in flight. `*out_output` receives the
  * frame's `output` as passed to `cujpegxl_encoder_submit`, with `size` set to
