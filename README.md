@@ -3,6 +3,11 @@
 ![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/65c6b39a757c71d6282ca5fe59cf995d08d387e0/doc/logo.svg)
 
 [![CI](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml/badge.svg)](https://github.com/m-pilia/cujpegxl/actions/workflows/ci.yaml)
+[![PyPI](https://img.shields.io/pypi/v/cujpegxl)](https://pypi.org/project/cujpegxl/)
+[![Wheel](https://img.shields.io/pypi/wheel/cujpegxl)](https://pypi.org/project/cujpegxl/#files)
+[![Python](https://img.shields.io/pypi/pyversions/cujpegxl)](https://pypi.org/project/cujpegxl/)
+[![License](https://img.shields.io/github/license/m-pilia/cujpegxl)](https://github.com/m-pilia/cujpegxl/blob/c369abf5f4436c51bab95635b6ac3ca4ad2a7244/LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20aarch64%20%7C%20CUDA-informational)](#supported-architectures)
 
 This project is a GPU-accelerated CUDA implementation of a JPEG XL encoder, covering a GPU- and real-time-friendly subset of the JPEG XL algorithm.
 
