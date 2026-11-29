@@ -208,7 +208,6 @@ TEST(FrontendQuantize, QuantizeResidualReconstructsWithinHalfStep) {
                 const std::size_t slot{
                     covered_plane_slot(side, bx, by, BW, static_cast<std::size_t>(raw))};
                 const float xv{__half2float(f.coeffs[slot])};
-                const float yv{__half2float(f.coeffs[CPLANE + slot])};
                 const float bv{__half2float(f.coeffs[2 * CPLANE + slot])};
                 const float wy{weight(side, 1, raw)};
                 const float wx{weight(side, 0, raw)};
