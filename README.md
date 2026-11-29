@@ -1,4 +1,4 @@
-# cujpegxl - GPU CUDA-accelerated JPEG XL encoder
+# cujpegxl - GPU-accelerated JPEG XL encoder in CUDA
 
 ![logo](https://raw.githubusercontent.com/m-pilia/cujpegxl/65c6b39a757c71d6282ca5fe59cf995d08d387e0/doc/logo.svg)
 
@@ -163,7 +163,7 @@ bazelisk build --config=jetson_jp72 //packaging:install_tree
 
 ## Features
 
-Quality and compression rate are lower compared to the reference libjxl implementation. This is expected, as cujpegxl only implements a subset of the JPEG XL algorithm, excluding some parts of it (in particular, some GPU-unfriendly steps are intentionally omitted for performance reasons).
+Quality and compression rate are lower compared to the reference libjxl implementation. This is expected, as cujpegxl only implements a subset of the JPEG XL algorithm, excluding or approximating some parts of it for performance reasons.
 
 Notable exclusions include:
 - rANS+Huffman coding used only for AC coefficients; DC and AcMetadata use Huffman coding only.
