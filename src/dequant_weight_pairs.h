@@ -12,8 +12,7 @@
 
 namespace cujpegxl {
 
-// A dequantization weight with its correctly rounded reciprocal, so that a
-// division by the weight is exact without the IEEE division (div_rn).
+// A dequantization weight with its correctly rounded reciprocal.
 struct alignas(8) DequantWeightPair {
     float weight;
     float inv_weight;

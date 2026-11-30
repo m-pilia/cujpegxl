@@ -12,7 +12,6 @@
 #include "cfl.h"
 #include "coeff_order.h"
 #include "dequant_weight_pairs.h"
-#include "exact_div.cuh"
 #include "quant_calibration.h"
 #include "round_to_int.h"
 #include "vardct_layout.h"
@@ -34,25 +33,29 @@ __host__ __device__ constexpr std::uint32_t table_entry(std::uint32_t side, std:
     return (side == 32 ? DCT32_ENTRY_OFFSET : (side == 16 ? DCT16_ENTRY_OFFSET : 0u)) + raw;
 }
 
-struct alignas(sizeof(float4)) WeightPairTable {
-    DequantWeightPair w[3][TABLE_ENTRIES];
+// Y needs its weights for the roundtrip, X and B ([0] and [1] of xb_inv) only
+// the reciprocals.
+struct alignas(sizeof(float4)) QuantWeightTable {
+    DequantWeightPair y[TABLE_ENTRIES];
+    float xb_inv[2][TABLE_ENTRIES];
 };
 
 template <std::size_t COEFFS>
-constexpr void copy_weight_pairs(const DequantWeightPairs<COEFFS>& pairs, std::uint32_t side,
-                                 WeightPairTable* table) {
-    for (std::size_t c{0}; c < 3; ++c) {
-        for (std::uint32_t raw{0}; raw < COEFFS; ++raw) {
-            table->w[c][table_entry(side, raw)] = pairs.w[c][raw];
-        }
+constexpr void copy_quant_weights(const DequantWeightPairs<COEFFS>& pairs, std::uint32_t side,
+                                  QuantWeightTable* table) {
+    for (std::uint32_t raw{0}; raw < COEFFS; ++raw) {
+        const std::uint32_t entry{table_entry(side, raw)};
+        table->y[entry] = pairs.w[1][raw];
+        table->xb_inv[0][entry] = pairs.w[0][raw].inv_weight;
+        table->xb_inv[1][entry] = pairs.w[2][raw].inv_weight;
     }
 }
 
-constexpr WeightPairTable make_weight_pair_table() {
-    WeightPairTable table{};
-    copy_weight_pairs(DCT8_DEQUANT_PAIRS, 8, &table);
-    copy_weight_pairs(DCT16_DEQUANT_PAIRS, 16, &table);
-    copy_weight_pairs(DCT32_DEQUANT_PAIRS, 32, &table);
+constexpr QuantWeightTable make_quant_weight_table() {
+    QuantWeightTable table{};
+    copy_quant_weights(DCT8_DEQUANT_PAIRS, 8, &table);
+    copy_quant_weights(DCT16_DEQUANT_PAIRS, 16, &table);
+    copy_quant_weights(DCT32_DEQUANT_PAIRS, 32, &table);
     return table;
 }
 
@@ -81,7 +84,7 @@ constexpr ThresholdTable make_threshold_table() {
 
 // In global memory: the lanes of a warp read different entries, which
 // constant memory would serialize.
-__device__ const WeightPairTable WEIGHT_PAIRS{make_weight_pair_table()};
+__device__ const QuantWeightTable QUANT_WEIGHTS{make_quant_weight_table()};
 __device__ const ThresholdTable THRESHOLDS{make_threshold_table()};
 
 // The quantization parameters of a lane's two adjacent slots, from table
@@ -90,18 +93,18 @@ struct LaneWeightPairs {
     DequantWeightPair slot[2];
 };
 
-__device__ inline LaneWeightPairs lane_weight_pairs(std::uint32_t channel, std::uint32_t entry) {
-    const float4 w{__ldg(reinterpret_cast<const float4*>(&WEIGHT_PAIRS.w[channel][entry]))};
+__device__ inline LaneWeightPairs lane_y_weight_pairs(std::uint32_t entry) {
+    const float4 w{__ldg(reinterpret_cast<const float4*>(&QUANT_WEIGHTS.y[entry]))};
     return {{{w.x, w.y}, {w.z, w.w}}};
 }
 
-struct LaneThresholds {
+struct LaneValues {
     float slot[2];
 };
 
-__device__ inline LaneThresholds lane_thresholds(std::uint32_t luma, std::uint32_t entry) {
-    const float2 t{__ldg(reinterpret_cast<const float2*>(&THRESHOLDS.t[luma][entry]))};
-    return {{t.x, t.y}};
+__device__ inline LaneValues lane_values(const float* table, std::uint32_t entry) {
+    const float2 v{__ldg(reinterpret_cast<const float2*>(&table[entry]))};
+    return {{v.x, v.y}};
 }
 
 __device__ inline int quantize_deadzone(float steps, float threshold) {
@@ -307,7 +310,8 @@ __device__ inline std::uint32_t position_stats_base(const TilePosition& p, std::
 //   4 tile rows, i.e. the same warp), with its quantizer strength and
 //   low-frequency slot mask.
 // - Y is quantized first, since it does not depend on the color map; each
-//   thread keeps its Y roundtrip values in registers for the X/B residuals.
+//   thread keeps its Y roundtrip values, scaled by the quantizer strength, in
+//   registers for the X/B residuals, which are quantized in quant steps.
 // - The CfL regression sums are reduced per slot and tile row, then over the
 //   block, in a fixed order.
 // - Each position derives its DC from its transform's LLF corner in the staged
@@ -329,8 +333,8 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
                          CoeffOrderStats* __restrict__ order_stats) {
     __shared__ __align__(16) __half tile_coeffs[3][TILE_SLOTS];
     __shared__ std::uint64_t tile_llf_mask[TILE_POSITIONS];
-    // The owner's quantizer strength and its reciprocal.
-    __shared__ float2 tile_qgsf[TILE_POSITIONS];
+    // The owner's quantizer strength.
+    __shared__ float tile_qgsf[TILE_POSITIONS];
     __shared__ TilePosition tile_pos[TILE_POSITIONS];
     __shared__ std::int32_t tile_nz[3][TILE_POSITIONS];
     __shared__ __align__(16) std::uint32_t tile_order_stats[PACKED_ORDER_STATS_WORDS];
@@ -374,8 +378,7 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
         const bool in_frame{lx < cols && ly < rows};
         tile_pos[tid] = pos;
         tile_llf_mask[tid] = in_frame ? llf_slot_mask(side, covered_ordinal) : ~std::uint64_t{0};
-        const float qgsf{static_cast<float>(owner_qf) * gsf};
-        tile_qgsf[tid] = make_float2(qgsf, 1.0f / qgsf);
+        tile_qgsf[tid] = static_cast<float>(owner_qf) * gsf;
         for (std::uint32_t c{0}; c < 3; ++c) {
             tile_nz[c][tid] = 0;
         }
@@ -456,7 +459,7 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
         }
     }
 
-    float y_round[QUANT_STEPS][2];
+    float y_round_scaled[QUANT_STEPS][2];
 #pragma unroll
     for (std::uint32_t k{0}; k < QUANT_STEPS; ++k) {
         const std::uint32_t p{k * QUANT_WARPS + warp};
@@ -464,19 +467,19 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
             continue;
         }
         const TilePosition at_pos{tile_pos[p]};
-        const float2 qgsf{tile_qgsf[p]};
+        const float qgsf{tile_qgsf[p]};
         const std::uint32_t entry{
             table_entry(at_pos.side, at_pos.covered_ordinal * BLOCK_SLOTS + 2 * lane)};
-        const LaneWeightPairs wy{lane_weight_pairs(1, entry)};
-        const LaneThresholds thresholds{lane_thresholds(1, entry)};
+        const LaneWeightPairs wy{lane_y_weight_pairs(entry)};
+        const LaneValues thresholds{lane_values(THRESHOLDS.t[1], entry)};
         std::int16_t qy[2];
         bool nonzero[2];
 #pragma unroll
         for (std::uint32_t j{0}; j < 2; ++j) {
             const float yr{__half2float(tile_coeffs[1][p * BLOCK_SLOTS + 2 * lane + j])};
-            const int qy_int{quantize_deadzone(
-                div_rn(yr * qgsf.x, wy.slot[j].weight, wy.slot[j].inv_weight), thresholds.slot[j])};
-            y_round[k][j] = div_rn(static_cast<float>(qy_int) * wy.slot[j].weight, qgsf.x, qgsf.y);
+            const int qy_int{
+                quantize_deadzone(yr * qgsf * wy.slot[j].inv_weight, thresholds.slot[j])};
+            y_round_scaled[k][j] = static_cast<float>(qy_int) * wy.slot[j].weight;
             qy[j] = static_cast<std::int16_t>(qy_int);
             nonzero[j] = qy_int != 0;
         }
@@ -523,12 +526,12 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
             continue;
         }
         const TilePosition at_pos{tile_pos[p]};
-        const float qgsf{tile_qgsf[p].x};
+        const float qgsf{tile_qgsf[p]};
         const std::uint32_t entry{
             table_entry(at_pos.side, at_pos.covered_ordinal * BLOCK_SLOTS + 2 * lane)};
-        const LaneWeightPairs wx{lane_weight_pairs(0, entry)};
-        const LaneWeightPairs wb{lane_weight_pairs(2, entry)};
-        const LaneThresholds thresholds{lane_thresholds(0, entry)};
+        const LaneValues inv_wx{lane_values(QUANT_WEIGHTS.xb_inv[0], entry)};
+        const LaneValues inv_wb{lane_values(QUANT_WEIGHTS.xb_inv[1], entry)};
+        const LaneValues thresholds{lane_values(THRESHOLDS.t[0], entry)};
         std::int16_t qx[2];
         std::int16_t qb[2];
         bool nonzero_x[2];
@@ -538,12 +541,10 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
             const std::uint32_t at{p * BLOCK_SLOTS + 2 * lane + j};
             const float xr{__half2float(tile_coeffs[0][at])};
             const float br{__half2float(tile_coeffs[2][at])};
-            const int qx_int{quantize_deadzone(div_rn((xr - ytox * y_round[k][j]) * qgsf,
-                                                      wx.slot[j].weight, wx.slot[j].inv_weight),
-                                               thresholds.slot[j])};
-            const int qb_int{quantize_deadzone(div_rn((br - ytob * y_round[k][j]) * qgsf,
-                                                      wb.slot[j].weight, wb.slot[j].inv_weight),
-                                               thresholds.slot[j])};
+            const int qx_int{quantize_deadzone(
+                (xr * qgsf - ytox * y_round_scaled[k][j]) * inv_wx.slot[j], thresholds.slot[j])};
+            const int qb_int{quantize_deadzone(
+                (br * qgsf - ytob * y_round_scaled[k][j]) * inv_wb.slot[j], thresholds.slot[j])};
             qx[j] = static_cast<std::int16_t>(qx_int);
             qb[j] = static_cast<std::int16_t>(qb_int);
             nonzero_x[j] = qx_int != 0;

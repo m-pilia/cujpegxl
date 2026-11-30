@@ -134,11 +134,6 @@ cc_test(
 )
 
 cc_library(
-    name = "exact_div",
-    hdrs = ["exact_div.cuh"],
-)
-
-cc_library(
     name = "warp_scan",
     hdrs = ["warp_scan.cuh"],
 )
@@ -264,7 +259,6 @@ cuda_library(
     deps = [
         ":cfl",
         ":coeff_order",
-        ":exact_div",
         ":quant_consts",
         ":round_to_int",
         ":vardct_layout",
