@@ -3,6 +3,8 @@
 
 #include "xyb_math_check.h"
 
+#include <cstring>
+
 #include <cuda_runtime.h>
 
 #include "xyb_impl.cuh"
@@ -19,6 +21,16 @@ struct PowPair {
     float exponent;
     __device__ float candidate(float v) const { return pow_normal(v, exponent); }
     __device__ float reference(float v) const { return __powf(v, exponent); }
+};
+
+struct SrgbToLinearClampPair {
+    __device__ float candidate(float v) const { return srgb_to_linear(v); }
+    __device__ float reference(float v) const { return clamp01(srgb_to_linear(v)); }
+};
+
+struct CbrtOpsinBiasPair {
+    __device__ float candidate(float v) const { return cbrt_normal(v); }
+    __device__ float reference(float) const { return CBRT_OPSIN_BIAS; }
 };
 
 template <typename Pair>
@@ -64,6 +76,17 @@ std::optional<Mismatches> cbrt_normal_mismatches(std::uint32_t first_bits,
 std::optional<Mismatches> pow_normal_mismatches(float exponent, std::uint32_t first_bits,
                                                 std::uint32_t last_bits) {
     return count_mismatches(PowPair{.exponent = exponent}, first_bits, last_bits);
+}
+
+std::optional<Mismatches> cbrt_opsin_bias_mismatches() {
+    std::uint32_t bias_bits{};
+    std::memcpy(&bias_bits, &OPSIN_BIAS, sizeof(bias_bits));
+    return count_mismatches(CbrtOpsinBiasPair{}, bias_bits, bias_bits);
+}
+
+std::optional<Mismatches> srgb_to_linear_clamp_mismatches(std::uint32_t first_bits,
+                                                          std::uint32_t last_bits) {
+    return count_mismatches(SrgbToLinearClampPair{}, first_bits, last_bits);
 }
 
 }  // namespace cujpegxl

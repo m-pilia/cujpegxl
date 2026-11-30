@@ -30,14 +30,15 @@ constexpr float LEFT_CHROMA_OFFSET{0.5f};
 // coordinates of the pixels before the image filter the same clamped texels as
 // the first pixel's, while those past it are clamped to the last pixel's (for
 // odd dimensions they would filter differently).
-__device__ inline float3 Nv12Source::xyb(float gx, float gy) const {
+template <ChromaOrder Order>
+__device__ inline float3 Nv12Source<Order>::xyb(float gx, float gy) const {
     // Point sampling at an integral coordinate reads that texel.
     const float luma_sample{tex2D<float>(luma_, gx, gy)};
     const float2 c{
         tex2D<float2>(chroma_, fminf(chroma_coordinate(gx, chroma_x_offset_), chroma_x_max_),
                       fminf(chroma_coordinate(gy, CENTRED_CHROMA_OFFSET), chroma_y_max_))};
-    const float cb{swapped_chroma_ ? c.y : c.x};
-    const float cr{swapped_chroma_ ? c.x : c.y};
+    const float cb{Order == ChromaOrder::CB_CR ? c.x : c.y};
+    const float cr{Order == ChromaOrder::CB_CR ? c.y : c.x};
     return linear_rgb_to_xyb(srgb_to_linear(ycbcr_to_srgb(luma_sample, cb, cr, coefficients_)));
 }
 

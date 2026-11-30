@@ -971,7 +971,13 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
 #pragma unroll
     for (int k{0}; k < FULL_STEPS; ++k) {
         load_sample((warp + k * ROWS_PER_STEP) * PAD + HALO + lane, gx, gy);
-        gy += ROWS_PER_STEP;
+        if constexpr (std::is_same_v<Coordinate, float>) {
+            // An opaque add: the compiler would turn a plain one back into an
+            // integer add and a conversion.
+            gy = __fadd_rn(gy, ROWS_PER_STEP);
+        } else {
+            gy += ROWS_PER_STEP;
+        }
     }
     if (warp < PAD - FULL_STEPS * ROWS_PER_STEP) {
         load_sample((warp + FULL_STEPS * ROWS_PER_STEP) * PAD + HALO + lane, gx, gy);

@@ -43,5 +43,26 @@ TEST(XybImplGpuTest, PowNormalMatchesLibdeviceForTheSrgbExponent) {
     EXPECT_EQ(mismatches->count, 0u) << "first at bits 0x" << std::hex << mismatches->first_bits;
 }
 
+// The opsin transform subtracts the constant in place of cbrt_normal's value.
+TEST(XybImplGpuTest, CbrtOpsinBiasIsCbrtNormalOfTheBias) {
+    const auto mismatches{cbrt_opsin_bias_mismatches()};
+    ASSERT_TRUE(mismatches.has_value());
+    EXPECT_EQ(mismatches->count, 0u);
+}
+
+// The opsin transform does not clamp srgb_to_linear's results, so it relies on
+// every R'G'B' in [0, 1] mapping into [0, 1]. The upper bound is not guaranteed
+// by construction: the largest power base is 0.99999994, and the power stays
+// within 1 only while the approximate lg2 returns no positive value for bases
+// below 1 and the approximate ex2 no value above 1 for non-positive operands.
+// Their accuracy there is not specified, so a new GPU architecture, or a
+// toolkit that lowers the approximations differently, may break this; the
+// clamp is then needed again.
+TEST(XybImplGpuTest, SrgbToLinearMapsTheUnitIntervalIntoItself) {
+    const auto mismatches{srgb_to_linear_clamp_mismatches(0, float_bits(127))};
+    ASSERT_TRUE(mismatches.has_value());
+    EXPECT_EQ(mismatches->count, 0u) << "first at bits 0x" << std::hex << mismatches->first_bits;
+}
+
 }  // namespace
 }  // namespace cujpegxl

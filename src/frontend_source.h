@@ -44,11 +44,16 @@ private:
     bool valid_{false};
 };
 
-// NV12 and NV21, sampled through Nv12Textures of the image.
+// The order of the two samples of a chroma texel.
+enum class ChromaOrder : std::uint8_t { CB_CR, CR_CB };
+
+// NV12 (CB_CR) and NV21 (CR_CB), sampled through Nv12Textures of the image.
+template <ChromaOrder Order>
 class Nv12Source {
 public:
     using Coordinate = float;
 
+    // The image's format must have the chroma order Order.
     Nv12Source(const Nv12Textures& textures, const InputImage& image);
 
     __device__ float3 xyb(float gx, float gy) const;
@@ -60,8 +65,6 @@ private:
     float chroma_x_offset_;
     float chroma_x_max_;
     float chroma_y_max_;
-    // The chroma texels hold (Cr, Cb) rather than (Cb, Cr).
-    bool swapped_chroma_;
 };
 
 // UYVY and YUYV, read directly.
@@ -106,7 +109,8 @@ private:
     std::int32_t b_offset_;
 };
 
-using FrontendSource = std::variant<Nv12Source, PackedYuv422Source, PackedRgb8Source>;
+using FrontendSource = std::variant<Nv12Source<ChromaOrder::CB_CR>, Nv12Source<ChromaOrder::CR_CB>,
+                                    PackedYuv422Source, PackedRgb8Source>;
 
 // The front end's source of `image`, which must stay unchanged while the front
 // end reads it. Only the semi-planar formats are read through textures, which

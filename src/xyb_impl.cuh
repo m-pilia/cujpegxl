@@ -25,6 +25,8 @@ constexpr float M20{0.24342268924547819f};
 constexpr float M21{0.20476744424496821f};
 constexpr float M22{1.0f - M20 - M21};
 constexpr float OPSIN_BIAS{0.0037930732552754493f};
+// The correctly rounded cube root of OPSIN_BIAS, which cbrt_normal returns for it.
+constexpr float CBRT_OPSIN_BIAS{0x1.3f64eap-3f};
 
 constexpr float CHROMA_CENTER{128.0f / 255.0f};
 
@@ -44,7 +46,8 @@ __device__ inline float cbrt_normal(float v) {
     return fmaf(residual, -THIRD, estimate);
 }
 
-// The power's base is at least 0.055 / 1.055 for encoded in [0, 1].
+// The power's base is at least 0.055 / 1.055 for encoded in [0, 1], where the
+// result is in [0, 1].
 __device__ inline float srgb_to_linear(float encoded) {
     return encoded <= 0.04045f ? encoded * (1.0f / 12.92f)
                                : pow_normal((encoded + 0.055f) * (1.0f / 1.055f), 2.4f);
@@ -67,8 +70,7 @@ __device__ inline float3 ycbcr_to_srgb(float luma_sample, float cb_sample, float
 
 // For R'G'B' in [0, 1].
 __device__ inline float3 srgb_to_linear(float3 srgb) {
-    return {clamp01(srgb_to_linear(srgb.x)), clamp01(srgb_to_linear(srgb.y)),
-            clamp01(srgb_to_linear(srgb.z))};
+    return {srgb_to_linear(srgb.x), srgb_to_linear(srgb.y), srgb_to_linear(srgb.z)};
 }
 
 // The raw ToXYB opsin values (not ScaleXYB'd) of libjxl, as (X, Y, B).
@@ -76,15 +78,10 @@ __device__ inline float3 linear_rgb_to_xyb(float3 rgb) {
     const float r{rgb.x};
     const float g{rgb.y};
     const float b{rgb.z};
-    float m0{fmaxf(M00 * r + M01 * g + M02 * b + OPSIN_BIAS, 0.0f)};
-    float m1{fmaxf(M10 * r + M11 * g + M12 * b + OPSIN_BIAS, 0.0f)};
-    float m2{fmaxf(M20 * r + M21 * g + M22 * b + OPSIN_BIAS, 0.0f)};
-
-    // r, g and b are non-negative, so m0..m2 are at least OPSIN_BIAS.
-    const float neg_cbrt_bias{-cbrt_normal(OPSIN_BIAS)};
-    m0 = cbrt_normal(m0) + neg_cbrt_bias;
-    m1 = cbrt_normal(m1) + neg_cbrt_bias;
-    m2 = cbrt_normal(m2) + neg_cbrt_bias;
+    // r, g and b are non-negative, so the mixes are at least OPSIN_BIAS.
+    const float m0{cbrt_normal(M00 * r + M01 * g + M02 * b + OPSIN_BIAS) - CBRT_OPSIN_BIAS};
+    const float m1{cbrt_normal(M10 * r + M11 * g + M12 * b + OPSIN_BIAS) - CBRT_OPSIN_BIAS};
+    const float m2{cbrt_normal(M20 * r + M21 * g + M22 * b + OPSIN_BIAS) - CBRT_OPSIN_BIAS};
 
     return {0.5f * (m0 - m1), 0.5f * (m0 + m1), m2};
 }

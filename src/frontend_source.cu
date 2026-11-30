@@ -71,17 +71,30 @@ Nv12Textures::~Nv12Textures() {
     }
 }
 
-Nv12Source::Nv12Source(const Nv12Textures& textures, const InputImage& image)
+namespace {
+
+ChromaOrder chroma_order(InputFormat format) {
+    return format_info(format).offsets[0] == 0 ? ChromaOrder::CB_CR : ChromaOrder::CR_CB;
+}
+
+}  // namespace
+
+template <ChromaOrder Order>
+Nv12Source<Order>::Nv12Source(const Nv12Textures& textures, const InputImage& image)
     : luma_{textures.luma()},
       chroma_{textures.chroma()},
       coefficients_{ycbcr_coefficients(image.matrix, image.range)},
       chroma_x_offset_{image.siting == ChromaSiting::LEFT ? LEFT_CHROMA_OFFSET
                                                           : CENTRED_CHROMA_OFFSET},
       chroma_x_max_{chroma_coordinate(static_cast<float>(image.width - 1), chroma_x_offset_)},
-      chroma_y_max_{chroma_coordinate(static_cast<float>(image.height - 1), CENTRED_CHROMA_OFFSET)},
-      swapped_chroma_{format_info(image.format).offsets[0] != 0} {
+      chroma_y_max_{
+          chroma_coordinate(static_cast<float>(image.height - 1), CENTRED_CHROMA_OFFSET)} {
     assert(format_info(image.format).layout == InputLayout::SEMI_PLANAR_420);
+    assert(chroma_order(image.format) == Order);
 }
+
+template class Nv12Source<ChromaOrder::CB_CR>;
+template class Nv12Source<ChromaOrder::CR_CB>;
 
 PackedYuv422Source::PackedYuv422Source(const InputImage& image)
     : data_{image.planes[0]},
@@ -129,7 +142,10 @@ FrontendSource FrontendInput::source() const {
         case InputLayout::SEMI_PLANAR_420:
             break;
     }
-    return Nv12Source{*textures_, image_};
+    if (chroma_order(image_.format) == ChromaOrder::CB_CR) {
+        return Nv12Source<ChromaOrder::CB_CR>{*textures_, image_};
+    }
+    return Nv12Source<ChromaOrder::CR_CB>{*textures_, image_};
 }
 
 }  // namespace cujpegxl
