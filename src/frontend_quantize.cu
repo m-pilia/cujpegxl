@@ -180,31 +180,6 @@ static_assert(TILE_POSITIONS % QUANT_WARPS == 0 && TILE_VECTORS % QUANT_THREADS 
 // One CfL partial-sum thread per slot and tile row.
 static_assert(QUANT_THREADS == TILE_SIDE * BLOCK_SLOTS);
 
-// A tile's order statistics are summed in shared memory as one 8-bit counter
-// per CoeffOrderStats word, four per packed word: a tile adds at most
-// TILE_POSITIONS to any of them.
-constexpr std::uint32_t ORDER_STATS_WORDS = sizeof(CoeffOrderStats) / sizeof(std::uint32_t);
-constexpr std::uint32_t PACKED_ORDER_STATS_VECTORS = (ORDER_STATS_WORDS + 15) / 16;
-constexpr std::uint32_t PACKED_ORDER_STATS_WORDS = 4 * PACKED_ORDER_STATS_VECTORS;
-static_assert(TILE_POSITIONS <= 0xff && PACKED_ORDER_STATS_VECTORS <= QUANT_THREADS);
-
-__device__ inline void count_order_stat(std::uint32_t* packed_stats, std::uint32_t word) {
-    atomicAdd(&packed_stats[word / 4], std::uint32_t{1} << (word % 4 * 8));
-}
-
-// Counts the non-zero flags of a lane's two slots, words `base + 2 * lane` and
-// `base + 2 * lane + 1`, in one atomic; `base` is a multiple of 4, so the
-// lane's byte shifts depend on the lane only.
-__device__ inline void count_lane_nonzeros(std::uint32_t* packed_stats, std::uint32_t base,
-                                           std::uint32_t lane, bool nonzero0, bool nonzero1) {
-    const std::uint32_t shift{lane % 2 * 16};
-    const std::uint32_t increment{(nonzero0 ? std::uint32_t{1} << shift : 0u) |
-                                  (nonzero1 ? std::uint32_t{1} << (shift + 8) : 0u)};
-    if (increment != 0) {
-        atomicAdd(&packed_stats[base / 4 + lane / 2], increment);
-    }
-}
-
 // A thread's share of a tile's coefficients, loaded into registers in one batch
 // so that all global loads are in flight before the shared-memory store.
 // Threads below TILE_POSITIONS also carry the signals of their position.
@@ -295,11 +270,116 @@ struct TilePosition {
     std::uint8_t covered_ordinal;
 };
 
-// First CoeffOrderStats word of the non-zero counts of a position's slots.
-__device__ inline std::uint32_t position_stats_base(const TilePosition& p, std::uint32_t c) {
-    return static_cast<std::uint32_t>(coeff_order_offset(p.side, static_cast<int>(c))) +
-           p.covered_ordinal * BLOCK_SLOTS;
+// Sums `value` over the positions of the transform that covers a lane's
+// position, in a warp of four tile rows (lane ly % 4 * 8 + lx): a DCT16 spans
+// the lanes that differ in bits 0 and 3, a DCT32 also in bits 1 and 4.
+__device__ inline std::uint32_t sum_over_transform(std::uint32_t value, std::uint32_t side) {
+#pragma unroll
+    for (const std::uint32_t s : {1u, 8u, 2u, 16u}) {
+        const std::uint32_t other{__shfl_xor_sync(~0u, value, s)};
+        if (side == 32 || (side == 16 && (s == 1 || s == 8))) {
+            value += other;
+        }
+    }
+    return value;
 }
+
+// Transposes the 32x32 bit matrix whose row r is lane r's `row`: lane c gets
+// column c, whose bit r is bit c of lane r's row.
+__device__ inline std::uint32_t transpose_bits(std::uint32_t row, std::uint32_t lane) {
+    // Per stage s, the bits c with c & s == 0.
+    constexpr std::uint32_t LOW_COLUMNS[5]{0x0000ffffu, 0x00ff00ffu, 0x0f0f0f0fu, 0x33333333u,
+                                           0x55555555u};
+#pragma unroll
+    for (std::uint32_t i{0}; i < 5; ++i) {
+        const std::uint32_t s{16u >> i};
+        const bool high_lane{(lane & s) != 0};
+        const std::uint32_t partner{__shfl_xor_sync(~0u, row, s)};
+        // Rotating instead of shifting differs only in bits that are not kept.
+        const std::uint32_t moved{__funnelshift_l(partner, partner, high_lane ? 32 - s : s)};
+        const std::uint32_t keep{high_lane ? ~LOW_COLUMNS[i] : LOW_COLUMNS[i]};
+        row = (row & keep) | (moved & ~keep);
+    }
+    return row;
+}
+
+// The positions of a half tile (bit ly % 4 * 8 + lx) that are covered block
+// `ordinal` of their DCT of side 8 * m: owners are m-aligned, so a position's
+// ordinal is ly % m * m + lx % m.
+__host__ __device__ constexpr std::uint32_t ordinal_positions(std::uint32_t m,
+                                                              std::uint32_t ordinal) {
+    std::uint32_t positions{0};
+    for (std::uint32_t bit{0}; bit < 32; ++bit) {
+        if (bit / TILE_SIDE % m * m + bit % TILE_SIDE % m == ordinal) {
+            positions |= 1u << bit;
+        }
+    }
+    return positions;
+}
+
+// Adds a tile's non-zero counts of slot 2 * lane + j of channel c to
+// `order_stats`, one count per (side, covered ordinal) class. `masks` are the
+// tile's non-zero masks of the channel (word j, bit k is slot 2k + j).
+__device__ inline void count_order_stats(const uint2* masks, const TilePosition* tile_pos,
+                                         std::uint32_t c, std::uint32_t j, std::uint32_t lane,
+                                         CoeffOrderStats* order_stats) {
+    // Index h covers positions 32 * h + lane, i.e. bit lane of the half-tile words.
+    std::uint32_t rows[2];
+    std::uint32_t nonzero[2];
+#pragma unroll
+    for (std::uint32_t h{0}; h < 2; ++h) {
+        const uint2 mask{masks[32 * h + lane]};
+        rows[h] = j == 0 ? mask.x : mask.y;
+        nonzero[h] = __ballot_sync(~0u, rows[h] != 0);
+    }
+    const auto any_nonzero = [&](std::uint32_t positions0, std::uint32_t positions1) {
+        return ((positions0 & nonzero[0]) | (positions1 & nonzero[1])) != 0;
+    };
+    if (!any_nonzero(~0u, ~0u)) {
+        return;
+    }
+    std::uint32_t slot_nonzero[2];
+    std::uint32_t side16[2];
+    std::uint32_t side32[2];
+#pragma unroll
+    for (std::uint32_t h{0}; h < 2; ++h) {
+        slot_nonzero[h] = transpose_bits(rows[h], lane);
+        const std::uint32_t side{tile_pos[32 * h + lane].side};
+        side16[h] = __ballot_sync(~0u, side == 16);
+        side32[h] = __ballot_sync(~0u, side == 32);
+    }
+    const auto add_class = [&](std::uint32_t positions0, std::uint32_t positions1,
+                               std::size_t first_entry) {
+        if (!any_nonzero(positions0, positions1)) {
+            return;
+        }
+        const std::uint32_t count{static_cast<std::uint32_t>(__popc(slot_nonzero[0] & positions0) +
+                                                             __popc(slot_nonzero[1] & positions1))};
+        if (count != 0) {
+            atomicAdd(&order_stats->nonzeros[first_entry + 2 * lane + j], count);
+        }
+    };
+    const int channel{static_cast<int>(c)};
+    add_class(~(side16[0] | side32[0]), ~(side16[1] | side32[1]), coeff_order_offset(8, channel));
+    if (any_nonzero(side16[0], side16[1])) {
+#pragma unroll
+        for (std::uint32_t k{0}; k < 4; ++k) {
+            add_class(side16[0] & ordinal_positions(2, k), side16[1] & ordinal_positions(2, k),
+                      coeff_order_offset(16, channel) + k * BLOCK_SLOTS);
+        }
+    }
+    if (any_nonzero(side32[0], side32[1])) {
+#pragma unroll
+        for (std::uint32_t k{0}; k < 16; ++k) {
+            add_class(side32[0] & ordinal_positions(4, k), side32[1] & ordinal_positions(4, k),
+                      coeff_order_offset(32, channel) + k * BLOCK_SLOTS);
+        }
+    }
+}
+
+// One order-statistics warp per channel and slot parity.
+constexpr std::uint32_t ORDER_STATS_WARPS = 3 * 2;
+static_assert(TILE_POSITIONS / 32 + ORDER_STATS_WARPS <= QUANT_WARPS);
 
 // One CUDA block per 64x64 color tile. A DCT16/DCT32 never straddles a color
 // tile (its alignment divides the tile side), so the tile's positions hold
@@ -317,10 +397,10 @@ __device__ inline std::uint32_t position_stats_base(const TilePosition& p, std::
 // - Each position derives its DC from its transform's LLF corner in the staged
 //   tile and quantizes it.
 // - X and B are quantized against the tile's color map.
-// - The non-zero counts per coefficient (CoeffOrderStats) are summed per step
-//   in the tile's packed counters, then added to `order_stats`.
-// A warp quantizes the 64 slots of one position per step (two per lane), so
-// the non-zero counts of a step all go to one first-block.
+// - A warp quantizes the 64 slots of one position per step (two per lane), and
+//   keeps the step's ballots as the position's non-zero mask.
+// - From the masks, warps 0-1 derive the per-block non-zero counts, and the
+//   next warps the tile's non-zero counts per coefficient (CoeffOrderStats).
 __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
     quantize_tile_kernel(const __half* __restrict__ coeffs, const std::int8_t* __restrict__ acs,
                          const std::int32_t* __restrict__ quant_field,
@@ -336,8 +416,8 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
     // The owner's quantizer strength.
     __shared__ float tile_qgsf[TILE_POSITIONS];
     __shared__ TilePosition tile_pos[TILE_POSITIONS];
-    __shared__ std::int32_t tile_nz[3][TILE_POSITIONS];
-    __shared__ __align__(16) std::uint32_t tile_order_stats[PACKED_ORDER_STATS_WORDS];
+    // Word j, bit k: slot 2k + j is non-zero.
+    __shared__ uint2 tile_nz_mask[3][TILE_POSITIONS];
     __shared__ float cfl_warp[3][QUANT_WARPS];
     __shared__ float cfl_ratio[2];
 
@@ -380,7 +460,7 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
         tile_llf_mask[tid] = in_frame ? llf_slot_mask(side, covered_ordinal) : ~std::uint64_t{0};
         tile_qgsf[tid] = static_cast<float>(owner_qf) * gsf;
         for (std::uint32_t c{0}; c < 3; ++c) {
-            tile_nz[c][tid] = 0;
+            tile_nz_mask[c][tid] = make_uint2(0, 0);
         }
     }
     // Indexed as a uint4 array: through __half element addresses, clang splits
@@ -388,9 +468,6 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
 #pragma unroll
     for (std::uint32_t i{0}; i < FETCH_VECTORS; ++i) {
         reinterpret_cast<uint4*>(&tile_coeffs[0][0])[i * QUANT_THREADS + tid] = fetched.coeffs[i];
-    }
-    if (tid < PACKED_ORDER_STATS_VECTORS) {
-        reinterpret_cast<uint4*>(tile_order_stats)[tid] = make_uint4(0, 0, 0, 0);
     }
     __syncthreads();
 
@@ -486,13 +563,10 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
         const std::uint32_t blk{(tile_by + p / TILE_SIDE) * bw + tile_bx + p % TILE_SIDE};
         *reinterpret_cast<short2*>(&ac[cplane + blk * BLOCK_SLOTS + 2 * lane]) =
             make_short2(qy[0], qy[1]);
-        const int nz{__popc(__ballot_sync(~0u, nonzero[0])) +
-                     __popc(__ballot_sync(~0u, nonzero[1]))};
-        if (lane == 0 && nz != 0) {
-            atomicAdd(&tile_nz[1][at_pos.owner], nz);
+        const uint2 nz_mask{__ballot_sync(~0u, nonzero[0]), __ballot_sync(~0u, nonzero[1])};
+        if (lane == 0) {
+            tile_nz_mask[1][p] = nz_mask;
         }
-        count_lane_nonzeros(tile_order_stats, position_stats_base(at_pos, 1), lane, nonzero[0],
-                            nonzero[1]);
     }
     __syncthreads();
 
@@ -554,54 +628,46 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
         *reinterpret_cast<short2*>(&ac[blk * BLOCK_SLOTS + 2 * lane]) = make_short2(qx[0], qx[1]);
         *reinterpret_cast<short2*>(&ac[2 * cplane + blk * BLOCK_SLOTS + 2 * lane]) =
             make_short2(qb[0], qb[1]);
-        const int nz_x{__popc(__ballot_sync(~0u, nonzero_x[0])) +
-                       __popc(__ballot_sync(~0u, nonzero_x[1]))};
-        const int nz_b{__popc(__ballot_sync(~0u, nonzero_b[0])) +
-                       __popc(__ballot_sync(~0u, nonzero_b[1]))};
-        if (lane == 0 && nz_x != 0) {
-            atomicAdd(&tile_nz[0][at_pos.owner], nz_x);
+        const uint2 nz_mask_x{__ballot_sync(~0u, nonzero_x[0]), __ballot_sync(~0u, nonzero_x[1])};
+        const uint2 nz_mask_b{__ballot_sync(~0u, nonzero_b[0]), __ballot_sync(~0u, nonzero_b[1])};
+        if (lane == 0) {
+            tile_nz_mask[0][p] = nz_mask_x;
+            tile_nz_mask[2][p] = nz_mask_b;
         }
-        if (lane == 1 && nz_b != 0) {
-            atomicAdd(&tile_nz[2][at_pos.owner], nz_b);
-        }
-        count_lane_nonzeros(tile_order_stats, position_stats_base(at_pos, 0), lane, nonzero_x[0],
-                            nonzero_x[1]);
-        count_lane_nonzeros(tile_order_stats, position_stats_base(at_pos, 2), lane, nonzero_b[0],
-                            nonzero_b[1]);
     }
     __syncthreads();
 
-    const bool first_block{tid < TILE_POSITIONS && tid % TILE_SIDE < cols &&
-                           tid / TILE_SIDE < rows && pos.owner == tid};
-    if (tid < TILE_POSITIONS && tid % TILE_SIDE < cols && tid / TILE_SIDE < rows) {
-        const std::uint32_t m{static_cast<std::uint32_t>(pos.side) / 8};
-        const std::uint32_t covered{m * m};
-        const std::uint32_t log2_covered{m == 4 ? 4u : (m == 2 ? 2u : 0u)};
-        const std::uint32_t blk{(tile_by + tid / TILE_SIDE) * bw + tile_bx + tid % TILE_SIDE};
+    if (tid < TILE_POSITIONS) {
+        const bool in_frame{tid % TILE_SIDE < cols && tid / TILE_SIDE < rows};
+        const bool first_block{in_frame && pos.owner == tid};
+        const std::uint32_t side{pos.side};
+        std::uint32_t nz[3];
         for (std::uint32_t c{0}; c < 3; ++c) {
-            const std::uint32_t nz{static_cast<std::uint32_t>(tile_nz[c][pos.owner])};
-            nz_exact[c * nblk + blk] = first_block ? static_cast<std::int32_t>(nz) : 0;
-            nz_grid[c * nblk + blk] = static_cast<std::int32_t>((nz + covered - 1) >> log2_covered);
+            const uint2 mask{tile_nz_mask[c][tid]};
+            nz[c] = sum_over_transform(static_cast<std::uint32_t>(__popc(mask.x) + __popc(mask.y)),
+                                       side);
         }
-    }
-    if (first_block) {
-        count_order_stat(
-            tile_order_stats,
-            static_cast<std::uint32_t>(offsetof(CoeffOrderStats, blocks) / sizeof(std::uint32_t) +
-                                       coeff_order_side_index(pos.side)));
-    }
-    __syncthreads();
-
-    // The counters past ORDER_STATS_WORDS stay 0.
-    auto* const order_stats_words{reinterpret_cast<std::uint32_t*>(order_stats)};
-    for (std::uint32_t w{tid}; w < PACKED_ORDER_STATS_WORDS; w += QUANT_THREADS) {
-        const std::uint32_t packed{tile_order_stats[w]};
-        for (std::uint32_t b{0}; b < 4; ++b) {
-            const std::uint32_t count{(packed >> (b * 8)) & 0xff};
-            if (count != 0) {
-                atomicAdd(&order_stats_words[4 * w + b], count);
+        if (in_frame) {
+            const std::uint32_t m{side / 8};
+            const std::uint32_t covered{m * m};
+            const std::uint32_t log2_covered{m == 4 ? 4u : (m == 2 ? 2u : 0u)};
+            const std::uint32_t blk{(tile_by + tid / TILE_SIDE) * bw + tile_bx + tid % TILE_SIDE};
+            for (std::uint32_t c{0}; c < 3; ++c) {
+                nz_exact[c * nblk + blk] = first_block ? static_cast<std::int32_t>(nz[c]) : 0;
+                nz_grid[c * nblk + blk] =
+                    static_cast<std::int32_t>((nz[c] + covered - 1) >> log2_covered);
             }
         }
+        for (std::uint32_t i{0}; i < COEFF_ORDER_SIDES; ++i) {
+            const int first_blocks{__popc(__ballot_sync(
+                ~0u, first_block && coeff_order_side_index(static_cast<int>(side)) == i))};
+            if (lane == 0 && first_blocks != 0) {
+                atomicAdd(&order_stats->blocks[i], static_cast<std::uint32_t>(first_blocks));
+            }
+        }
+    } else if (warp < TILE_POSITIONS / 32 + ORDER_STATS_WARPS) {
+        const std::uint32_t pass{warp - TILE_POSITIONS / 32};
+        count_order_stats(tile_nz_mask[pass / 2], tile_pos, pass / 2, pass % 2, lane, order_stats);
     }
 }
 
