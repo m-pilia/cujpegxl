@@ -15,7 +15,6 @@
 #include "dct_impl.cuh"
 #include "dct_mma_impl.cuh"
 #include "dequant_weight_pairs.h"
-#include "exact_div.cuh"
 #include "frontend_source.cuh"
 #include "gaborish.h"
 #include "gpu_arch.h"
@@ -56,17 +55,16 @@ constexpr std::size_t LOAD_AQ_LOCAL_PEAK =
     TILE_FLOATS + PAD_SAMPLES + 2 * CELLS * CELLS + 6 * TB * TB;
 // The selection's horizontal-pass rows of each candidate size N start at sharp
 // Y, which they overlap, with vector v at v * (N + 1): the lanes of a warp
-// reading consecutive vectors hit distinct banks. The selection words follow:
-// the 8x8 and 16x16 costs, the 32x32 partial distortions and rates, and the
-// region layout. Then the rate terms of the quantized magnitudes below
-// RATE_TERMS (see accumulate_coeff_cost).
+// reading consecutive vectors hit distinct banks. The quantization products
+// follow (see init_quant_products), then the selection words: the 8x8 and
+// 16x16 costs, the 32x32 partial distortions and rates, and the region layout.
 constexpr int SELECT_ROWS16_OFFSET = 32 * (32 + 1);
 constexpr int SELECT_ROWS8_OFFSET = SELECT_ROWS16_OFFSET + 64 * (16 + 1);
-constexpr int SELECT_WORDS_OFFSET = SELECT_ROWS8_OFFSET + 128 * (8 + 1);
+constexpr int QUANT_PRODUCTS_OFFSET = SELECT_ROWS8_OFFSET + 128 * (8 + 1);
+static_assert(QUANT_PRODUCTS_OFFSET % 2 == 0, "float2 alignment");
+constexpr int SELECT_WORDS_OFFSET = QUANT_PRODUCTS_OFFSET + 2 * 64;
 constexpr std::size_t SELECT_WORDS = 16 + 4 + 2 * 2 + 1;
-constexpr int RATE_TERMS = 128;
-constexpr std::size_t RATE_TERMS_OFFSET = SELECT_WORDS_OFFSET + SELECT_WORDS;
-constexpr std::size_t REGION_LOCAL_PEAK = RATE_TERMS_OFFSET + RATE_TERMS;
+constexpr std::size_t REGION_LOCAL_PEAK = SELECT_WORDS_OFFSET + SELECT_WORDS;
 // The X/B horizontal-pass rows and coefficients, padded by region_row_index.
 constexpr int REGION_ROWS_FLOATS = TILE_SAMPLES + TILE_SAMPLES / 32;
 constexpr std::size_t RESIDENT_X_B_OFFSET = std::max(LOAD_AQ_LOCAL_PEAK, REGION_LOCAL_PEAK);
@@ -233,18 +231,22 @@ __device__ void gaborish_tile(const T* __restrict__ in, int tid, Store store) {
     }
 }
 
-// rate_terms[i] = 1 + log2f(1 + i) for 0 < i < RATE_TERMS, and 0 for i = 0.
-__device__ inline void init_rate_terms(float* __restrict__ rate_terms, int tid) {
-    if (tid < RATE_TERMS) {
-        rate_terms[tid] = tid == 0 ? 0.0f : 1.0f + log2f(1.0f + static_cast<float>(tid));
+// quant_products[8 sy + sx] = (qgsf / w, w / qgsf) for the Y DCT8 weight w of
+// position (sx, sy): the lanes of a warp reading distinct sx of one sy hit
+// distinct banks.
+__device__ inline void init_quant_products(float2* __restrict__ quant_products, float qgsf,
+                                           int tid) {
+    if (tid < 64) {
+        const DequantWeightPair w{DCT8_DEQUANT_PAIRS.w[1][(tid % 8) * 8 + tid / 8]};
+        quant_products[tid] = make_float2(qgsf * w.inv_weight, w.weight / qgsf);
     }
 }
 
 // Rate-distortion contribution of one Y candidate coefficient quantized with the
 // nearest DCT8 weight; the LLF corner is excluded.
-__device__ inline void accumulate_coeff_cost(float coeff, int fx, int fy, int n, float qgsf,
-                                             float inv_qgsf, const float* __restrict__ rate_terms,
-                                             float& dist, float& rate) {
+__device__ inline void accumulate_coeff_cost(float coeff, int fx, int fy, int n,
+                                             const float2* __restrict__ quant_products, float& dist,
+                                             float& rate) {
     const int m{n / 8};
     if (fx < m && fy < m) {
         return;
@@ -254,16 +256,12 @@ __device__ inline void accumulate_coeff_cost(float coeff, int fx, int fy, int n,
     int sy{(fy * 8 + n / 2) / n};
     sx = sx > 7 ? 7 : sx;
     sy = sy > 7 ? 7 : sy;
-    const DequantWeightPair w{DCT8_DEQUANT_PAIRS.w[1][sx * 8 + sy]};
-    const float q{rintf(div_rn(coeff * qgsf, w.weight, w.inv_weight))};
-    const float err{div_rn(q * w.weight, qgsf, inv_qgsf) - coeff};
+    const float2 products{quant_products[sy * 8 + sx]};
+    const float q{rintf(coeff * products.x)};
+    const float err{fmaf(q, products.y, -coeff)};
     dist += err * err;
-    const float mag{fabsf(q)};
-    if (mag < static_cast<float>(RATE_TERMS)) {
-        rate += rate_terms[static_cast<int>(mag)];
-    } else {
-        rate += 1.0f + log2f(1.0f + mag);
-    }
+    // The lg2 operand is at least 1, so flushing does not apply.
+    rate += q == 0.0f ? 0.0f : 1.0f + __nvvm_lg2_approx_ftz_f(1.0f + fabsf(q));
 }
 
 __device__ inline float candidate_cost(int n, float dist, float rate, float lambda) {
@@ -347,9 +345,8 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
     float* dist32{cost16 + 4};
     float* rate32{dist32 + 2};
     std::uint32_t* layout_word{reinterpret_cast<std::uint32_t*>(rate32 + 2)};
-    float* rate_terms{select + RATE_TERMS_OFFSET};
-    init_rate_terms(rate_terms, tid);
-    const float inv_qgsf{1.0f / qgsf};
+    float2* quant_products{reinterpret_cast<float2*>(select + QUANT_PRODUCTS_OFFSET)};
+    init_quant_products(quant_products, qgsf, tid);
     constexpr float INF{1.0e30f};
     const int lane{tid % 32};
     const int warp{tid / 32};
@@ -406,7 +403,7 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
 #pragma unroll
         for (int fy{0}; fy < 8; ++fy) {
             c[fy] *= DCT2D_SCALE<8>;
-            accumulate_coeff_cost(c[fy], fx, fy, 8, qgsf, inv_qgsf, rate_terms, dist, rate);
+            accumulate_coeff_cost(c[fy], fx, fy, 8, quant_products, dist, rate);
         }
         dist = lane_group_sum<8>(dist);
         rate = lane_group_sum<8>(rate);
@@ -425,7 +422,7 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
 #pragma unroll
         for (int fy{0}; fy < 16; ++fy) {
             c[fy] *= DCT2D_SCALE<16>;
-            accumulate_coeff_cost(c[fy], fx, fy, 16, qgsf, inv_qgsf, rate_terms, dist, rate);
+            accumulate_coeff_cost(c[fy], fx, fy, 16, quant_products, dist, rate);
         }
         dist = lane_group_sum<16>(dist);
         rate = lane_group_sum<16>(rate);
@@ -448,7 +445,7 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
                 c[m] *= DCT2D_SCALE<32>;
             }
             accumulate_coeff_cost(c[m], dct32_lane_fx(lane, m), dct32_lane_fy(part32, lane, m), 32,
-                                  qgsf, inv_qgsf, rate_terms, dist, rate);
+                                  quant_products, dist, rate);
         }
         dist = lane_group_sum<32>(dist);
         rate = lane_group_sum<32>(rate);

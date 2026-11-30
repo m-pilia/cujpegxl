@@ -369,7 +369,6 @@ cuda_library(
     deps = [
         ":dct_impl",
         ":dct_mma_impl",
-        ":exact_div",
         ":frontend_source",
         ":gpu_arch",
         ":quant_consts",
