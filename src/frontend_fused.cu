@@ -185,9 +185,10 @@ __device__ void erode_cells(const float* __restrict__ pre, float* __restrict__ e
     }
 }
 
-// Each thread filters a strip of GAB_STRIP_ROWS outputs in one column, sliding
-// a window of 5-wide input rows held in registers, so each input row is read
-// from shared memory once rather than once per output it contributes to.
+// Each thread filters a strip of GAB_STRIP_ROWS outputs in one column, reading
+// each input row of its footprint from shared memory once and reducing it to the
+// centre and the sums of its horizontal neighbours at distance 1 (near) and
+// 2 (far), which serve every output the row contributes to.
 constexpr int GAB_STRIP_ROWS{TILE_SAMPLES / FRONTEND_THREADS};
 static_assert(GAB_STRIP_ROWS * FRONTEND_THREADS == TILE_SAMPLES);
 
@@ -204,28 +205,29 @@ __device__ __forceinline__ T gaborish_weight(float w) {
 // passes each output with its tile index to store(index, value).
 template <typename T, typename Store>
 __device__ void gaborish_tile(const T* __restrict__ in, int tid, Store store) {
-    constexpr int WIDTH{2 * HALO + 1};
+    constexpr int ROWS{GAB_STRIP_ROWS + 2 * HALO};
     const int x0{tid % TILE_PX};
     const int y0{tid / TILE_PX * GAB_STRIP_ROWS};
-    T w[GAB_STRIP_ROWS + 2 * HALO][WIDTH];
+    T centre[ROWS];
+    T near[ROWS];
+    T far[ROWS];
 #pragma unroll
-    for (int r{0}; r < GAB_STRIP_ROWS + 2 * HALO; ++r) {
-#pragma unroll
-        for (int c{0}; c < WIDTH; ++c) {
-            w[r][c] = in[(y0 + r) * PAD + x0 + c];
-        }
+    for (int r{0}; r < ROWS; ++r) {
+        const T* row{in + (y0 + r) * PAD + x0 + HALO};
+        centre[r] = row[0];
+        near[r] = row[-1] + row[1];
+        far[r] = row[-2] + row[2];
     }
 #pragma unroll
     for (int k{0}; k < GAB_STRIP_ROWS; ++k) {
-        const auto at = [&](int dy, int dx) { return w[k + HALO + dy][HALO + dx]; };
-        const T e{at(0, -1) + at(0, 1) + at(-1, 0) + at(1, 0)};
-        const T r2{at(0, -2) + at(0, 2) + at(-2, 0) + at(2, 0)};
-        const T dg{at(-1, -1) + at(-1, 1) + at(1, -1) + at(1, 1)};
-        const T l8{at(-1, -2) + at(-1, 2) + at(1, -2) + at(1, 2) + at(-2, -1) + at(-2, 1) +
-                   at(2, -1) + at(2, 1)};
-        const T d4{at(-2, -2) + at(-2, 2) + at(2, -2) + at(2, 2)};
+        const int j{k + HALO};
+        const T e{near[j] + (centre[j - 1] + centre[j + 1])};
+        const T r2{far[j] + (centre[j - 2] + centre[j + 2])};
+        const T dg{near[j - 1] + near[j + 1]};
+        const T l8{(far[j - 1] + far[j + 1]) + (near[j - 2] + near[j + 2])};
+        const T d4{far[j - 2] + far[j + 2]};
         store((y0 + k) * TILE_STRIDE + x0,
-              gaborish_weight<T>(GAB_WC) * at(0, 0) + gaborish_weight<T>(GAB_WR) * e +
+              gaborish_weight<T>(GAB_WC) * centre[j] + gaborish_weight<T>(GAB_WR) * e +
                   gaborish_weight<T>(GAB_WR2) * r2 + gaborish_weight<T>(GAB_WD) * dg +
                   gaborish_weight<T>(GAB_WL) * l8 + gaborish_weight<T>(GAB_WD2) * d4);
     }
