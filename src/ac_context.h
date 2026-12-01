@@ -83,14 +83,15 @@ CUJPEGXL_ACC_HD inline std::uint32_t ac_zero_density_offset(int block_ctx) {
 
 // Within-block context for the AC coefficient at scan index `k` (raster scan
 // position), given the remaining non-zeros and the previous coefficient flag.
-CUJPEGXL_ACC_HD inline std::uint32_t ac_zero_density_context(std::uint32_t nonzeros_left,
-                                                             std::uint32_t k,
-                                                             std::uint32_t covered_blocks,
-                                                             std::uint32_t log2_covered_blocks,
-                                                             std::uint32_t prev) {
+// `num_nonzero_context` and `freq_context` hold AC_COEFF_NUM_NONZERO_CONTEXT and
+// AC_COEFF_FREQ_CONTEXT, or copies of them in a faster memory.
+CUJPEGXL_ACC_HD inline std::uint32_t ac_zero_density_context(
+    const std::uint16_t* num_nonzero_context, const std::uint16_t* freq_context,
+    std::uint32_t nonzeros_left, std::uint32_t k, std::uint32_t covered_blocks,
+    std::uint32_t log2_covered_blocks, std::uint32_t prev) {
     nonzeros_left = (nonzeros_left + covered_blocks - 1) >> log2_covered_blocks;
     k >>= log2_covered_blocks;
-    return (AC_COEFF_NUM_NONZERO_CONTEXT[nonzeros_left] + AC_COEFF_FREQ_CONTEXT[k]) * 2 + prev;
+    return (num_nonzero_context[nonzeros_left] + freq_context[k]) * 2 + prev;
 }
 
 // libjxl PredictFromTopAndLeft over the group-local normalized non-zero grid.

@@ -276,7 +276,8 @@ void tokenize_ac_group_clustered(const FrameCoefficients& fc, const CoeffOrders&
                         fc.ac[c][covered_plane_slot(side, gbx, gby, bw, order[k])]};
                     const std::uint32_t ctx{
                         histo_off +
-                        ac_zero_density_context(remaining, static_cast<std::uint32_t>(k),
+                        ac_zero_density_context(AC_COEFF_NUM_NONZERO_CONTEXT, AC_COEFF_FREQ_CONTEXT,
+                                                remaining, static_cast<std::uint32_t>(k),
                                                 static_cast<std::uint32_t>(cb), l2, prev)};
                     emit(pack_signed(v), ctx);
                     prev = v != 0 ? 1u : 0u;
