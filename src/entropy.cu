@@ -14,6 +14,7 @@
 #include "coeff_order.h"
 #include "dc_predict.h"
 #include "gpu_arch.h"
+#include "prefix_build.h"
 #include "src/bitstream/token_stream.h"
 #include "vardct_layout.h"
 #include "warp_scan.cuh"
@@ -208,30 +209,139 @@ __global__ void first_block_scatter_kernel(const std::int8_t* acs, std::size_t b
     }
 }
 
-constexpr int DC_EMIT_THREADS = 512;
+// A DcGroup's section is an ordered sequence of `m` items (blob_pre, then the
+// DC tokens, then blob_mid, then the AcMetadata tokens), each contributing a
+// known number of bits. The items are cut into chunks of DC_CHUNK_ITEMS, each
+// coded by a thread block of dc_tokenize_kernel into a scratch slot of its own
+// from the slot's bit 0; dc_place_kernel then copies the chunks to their bit
+// offsets in the section. A group owns the slots of its largest possible
+// section (every block a first-block) and uses the first ceil(m /
+// DC_CHUNK_ITEMS) of them.
+constexpr unsigned int DC_TOKENIZE_THREADS = 256;
+constexpr std::uint32_t DC_ITEMS_PER_THREAD = 8;
+constexpr std::uint32_t DC_CHUNK_ITEMS = DC_TOKENIZE_THREADS * DC_ITEMS_PER_THREAD;
+// A token is a prefix code of at most 15 bits and at most 29 raw bits (the
+// hybrid uint of a 32-bit value); besides its tokens, a chunk holds at most the
+// two header blobs.
+constexpr std::uint32_t DC_TOKEN_MAX_BITS = 15 + 29;
+constexpr auto DC_CHUNK_WORDS{static_cast<std::uint32_t>(
+    (DC_CHUNK_ITEMS * DC_TOKEN_MAX_BITS + 2 * DC_BLOB_STRIDE * 8 + 31) / 32)};
+constexpr unsigned int DC_PLACE_THREADS = 256;
+constexpr std::uint32_t DC_PLACE_BLOCKS = 64;
+static_assert(DC_TOKENIZE_THREADS % 32 == 0 && DC_PLACE_THREADS % 32 == 0);
 
-// A DcGroup holds up to 256x256 blocks, so a single thread block per group leaves
-// most of the device idle (a 4K frame has only 4 DcGroups). Each group is instead
-// split into DC_CHUNKS contiguous item ranges emitted by separate thread blocks;
-// a per-group scan of the chunk bit counts gives each chunk its bit offset within
-// the group so the concatenation still reproduces the reference bitstream. The
-// size pass also stores each thread's run offset within its chunk, so the emit
-// pass tokenizes every item only once.
-constexpr int DC_CHUNKS = 128;
+// Items of the section of a group of gbw x gbh blocks with `count`
+// first-blocks: 3 DC samples per block, the two blobs, the YtoX and YtoB
+// samples of its color tiles, and the ACS and QF samples of its first-blocks.
+__host__ __device__ constexpr std::uint32_t dc_section_items(std::uint32_t gbw, std::uint32_t gbh,
+                                                             std::uint32_t count) {
+    return 3 * gbw * gbh + 2 + 2 * ((gbw + 7) / 8) * ((gbh + 7) / 8) + 2 * count;
+}
 
-// A DcGroup is emitted cooperatively by one thread block: its section is an
-// ordered sequence of `m` items (blob_pre, then the DC tokens, then blob_mid,
-// then the AcMetadata tokens), each contributing a known number of bits. Threads
-// own contiguous runs of items, a block-wide scan of per-run bit counts gives
-// each run's bit offset, and each item is written at its offset via atomicOr so
-// runs that share a byte compose without a race. DcCtx caches the per-group
-// geometry and the AcMetadata channel-sample structure: YtoX (cw*ch), YtoB
-// (cw*ch), ACS+QF row 0 (count strategy samples), row 1 (count quant-field
-// samples), matching the host reference. The EPF channel that follows has a
-// single-symbol leaf of its own and codes no bits, so it has no items.
-// `acs`/`ytox_map`/
-// `ytob_map` are null for an all-DCT8 base-correlation frame; `fb_pos` lists this
-// group's first-block block indices in raster order.
+__host__ __device__ constexpr std::uint32_t dc_chunks(std::uint32_t items) {
+    return (items + DC_CHUNK_ITEMS - 1) / DC_CHUNK_ITEMS;
+}
+
+__host__ __device__ constexpr std::uint32_t dc_group_slots(std::uint32_t gbw, std::uint32_t gbh) {
+    return dc_chunks(dc_section_items(gbw, gbh, gbw * gbh));
+}
+
+constexpr auto DC_SIDE{static_cast<std::uint32_t>(DC_GROUP_BLOCKS)};
+
+// The chunk slots of the groups, in group order.
+struct DcChunkLayout {
+    std::uint32_t bw;
+    std::uint32_t bh;
+    std::uint32_t xdg;
+    std::uint32_t ydg;
+    std::uint32_t row_slots;  // slots of a group row other than the last
+    std::uint32_t num_slots;
+};
+
+DcChunkLayout dc_chunk_layout(std::size_t width, std::size_t height) {
+    DcChunkLayout l{};
+    l.bw = static_cast<std::uint32_t>(width / 8);
+    l.bh = static_cast<std::uint32_t>(height / 8);
+    l.xdg = (l.bw + DC_SIDE - 1) / DC_SIDE;
+    l.ydg = (l.bh + DC_SIDE - 1) / DC_SIDE;
+    const std::uint32_t last_w{l.bw - (l.xdg - 1) * DC_SIDE};
+    const std::uint32_t last_h{l.bh - (l.ydg - 1) * DC_SIDE};
+    l.row_slots = (l.xdg - 1) * dc_group_slots(DC_SIDE, DC_SIDE) + dc_group_slots(last_w, DC_SIDE);
+    l.num_slots = (l.ydg - 1) * l.row_slots + (l.xdg - 1) * dc_group_slots(DC_SIDE, last_h) +
+                  dc_group_slots(last_w, last_h);
+    return l;
+}
+
+struct DcGroupExtent {
+    std::uint32_t bx0;
+    std::uint32_t by0;
+    std::uint32_t gbw;
+    std::uint32_t gbh;
+};
+
+__device__ DcGroupExtent dc_group_extent(const DcChunkLayout& l, std::uint32_t g) {
+    DcGroupExtent e{};
+    e.bx0 = (g % l.xdg) * DC_SIDE;
+    e.by0 = (g / l.xdg) * DC_SIDE;
+    e.gbw = min(DC_SIDE, l.bw - e.bx0);
+    e.gbh = min(DC_SIDE, l.bh - e.by0);
+    return e;
+}
+
+// Every group left of the last column is DC_SIDE blocks wide.
+__device__ std::uint32_t dc_group_first_slot(const DcChunkLayout& l, std::uint32_t g) {
+    const std::uint32_t gy{g / l.xdg};
+    const std::uint32_t gbh{min(DC_SIDE, l.bh - gy * DC_SIDE)};
+    return gy * l.row_slots + (g - gy * l.xdg) * dc_group_slots(DC_SIDE, gbh);
+}
+
+struct DcChunk {
+    std::uint32_t g;
+    std::uint32_t index;  // within the group
+};
+
+__device__ DcChunk dc_locate_chunk(const DcChunkLayout& l, std::uint32_t slot) {
+    const std::uint32_t gy{min(slot / l.row_slots, l.ydg - 1)};
+    const std::uint32_t in_row{slot - gy * l.row_slots};
+    const std::uint32_t inner{dc_group_slots(DC_SIDE, min(DC_SIDE, l.bh - gy * DC_SIDE))};
+    const std::uint32_t gx{min(in_row / inner, l.xdg - 1)};
+    return {.g = gy * l.xdg + gx, .index = in_row - gx * inner};
+}
+
+__device__ std::uint32_t dc_group_chunks(const DcChunkLayout& l, std::uint32_t g,
+                                         const std::size_t* fb_count) {
+    const DcGroupExtent e{dc_group_extent(l, g)};
+    return dc_chunks(dc_section_items(e.gbw, e.gbh, static_cast<std::uint32_t>(fb_count[g])));
+}
+
+// The per-group inputs of dc_encode_groups, as documented there.
+struct DcSectionInputs {
+    const std::int32_t* dc;
+    const std::int32_t* quant_field;
+    const std::int8_t* acs;
+    const std::int8_t* ytox_map;
+    const std::int8_t* ytob_map;
+    const std::size_t* fb_pos;
+    const std::size_t* fb_count;
+    const std::uint8_t* dc_depth;
+    const std::uint16_t* dc_bits;
+    const std::uint8_t* acmeta_depth;
+    const std::uint16_t* acmeta_bits;
+    const std::uint8_t* blob_pre;
+    const std::uint32_t* blob_pre_off;
+    const std::uint32_t* blob_pre_bits;
+    const std::uint8_t* blob_mid;
+    const std::uint32_t* blob_mid_off;
+    const std::uint32_t* blob_mid_bits;
+};
+
+// DcCtx caches a group's geometry and the AcMetadata channel-sample structure:
+// YtoX (cw*ch), YtoB (cw*ch), ACS+QF row 0 (count strategy samples), row 1
+// (count quant-field samples), matching the host reference. The EPF channel
+// that follows has a single-symbol leaf of its own and codes no bits, so it has
+// no items. `acs`/`ytox_map`/`ytob_map` are null for an all-DCT8
+// base-correlation frame; `fb_pos` lists the group's first-block block indices
+// in raster order.
 struct DcCtx {
     const std::int32_t* dc;
     std::uint32_t bw;
@@ -257,45 +367,35 @@ struct DcCtx {
     std::uint32_t m;            // total items
 };
 
-__device__ DcCtx build_dc_ctx(std::uint32_t g, const std::int32_t* dc, std::uint32_t bw,
-                              std::uint32_t bh, std::uint32_t nblocks, std::uint32_t xdg,
-                              const std::int32_t* quant_field, const std::int8_t* acs,
-                              const std::int8_t* ytox_map, const std::int8_t* ytob_map,
-                              std::uint32_t cmw, const std::size_t* fb_pos,
-                              const std::size_t* fb_count, const std::uint8_t* dc_depth,
-                              const std::uint16_t* dc_bits, const std::uint8_t* acmeta_depth,
-                              const std::uint16_t* acmeta_bits, const std::uint8_t* blob_pre,
-                              const std::uint32_t* blob_pre_off, const std::uint32_t* blob_pre_bits,
-                              const std::uint8_t* blob_mid, const std::uint32_t* blob_mid_off,
-                              const std::uint32_t* blob_mid_bits) {
-    constexpr std::uint32_t side{DC_GROUP_BLOCKS};
+__device__ DcCtx build_dc_ctx(std::uint32_t g, const DcChunkLayout& l, const DcSectionInputs& in) {
+    const DcGroupExtent e{dc_group_extent(l, g)};
     DcCtx c{};
-    c.dc = dc;
-    c.bw = bw;
-    c.nblocks = nblocks;
-    c.bx0 = (g % xdg) * side;
-    c.by0 = (g / xdg) * side;
-    c.gbw = min(side, bw - c.bx0);
-    c.gbh = min(side, bh - c.by0);
-    c.dcd = dc_depth + g * AC_HISTOGRAM_SIZE;
-    c.dcb = dc_bits + g * AC_HISTOGRAM_SIZE;
-    c.amd = acmeta_depth + g * AC_HISTOGRAM_SIZE;
-    c.amb = acmeta_bits + g * AC_HISTOGRAM_SIZE;
-    c.pre = blob_pre + blob_pre_off[g];
-    c.pre_bits = blob_pre_bits[g];
-    c.mid = blob_mid + blob_mid_off[g];
-    c.mid_bits = blob_mid_bits[g];
-    c.qf = quant_field;
-    c.acs = acs;
-    c.ytox_map = ytox_map;
-    c.ytob_map = ytob_map;
-    c.cmw = cmw;
-    c.fb_pos = fb_pos + g * DC_FIRST_BLOCK_STRIDE;
+    c.dc = in.dc;
+    c.bw = l.bw;
+    c.nblocks = l.bw * l.bh;
+    c.bx0 = e.bx0;
+    c.by0 = e.by0;
+    c.gbw = e.gbw;
+    c.gbh = e.gbh;
+    c.dcd = in.dc_depth + g * AC_HISTOGRAM_SIZE;
+    c.dcb = in.dc_bits + g * AC_HISTOGRAM_SIZE;
+    c.amd = in.acmeta_depth + g * AC_HISTOGRAM_SIZE;
+    c.amb = in.acmeta_bits + g * AC_HISTOGRAM_SIZE;
+    c.pre = in.blob_pre + in.blob_pre_off[g];
+    c.pre_bits = in.blob_pre_bits[g];
+    c.mid = in.blob_mid + in.blob_mid_off[g];
+    c.mid_bits = in.blob_mid_bits[g];
+    c.qf = in.quant_field;
+    c.acs = in.acs;
+    c.ytox_map = in.ytox_map;
+    c.ytob_map = in.ytob_map;
+    c.cmw = (l.bw + 7) / 8;
+    c.fb_pos = in.fb_pos + g * DC_FIRST_BLOCK_STRIDE;
     c.n = c.gbw * c.gbh;
     c.cw = (c.gbw + 7) / 8;
     c.ch = (c.gbh + 7) / 8;
-    c.count = static_cast<std::uint32_t>(fb_count[g]);
-    c.m = 3 * c.n + 2 + 2 * c.cw * c.ch + 2 * c.count;
+    c.count = static_cast<std::uint32_t>(in.fb_count[g]);
+    c.m = dc_section_items(c.gbw, c.gbh, c.count);
     return c;
 }
 
@@ -383,23 +483,57 @@ __device__ void dc_put_items(const DcCtx& c, std::uint32_t a0, std::uint32_t a1,
     }
 }
 
-struct RunBitCounter {
+// Records a thread's items, so that each is coded once and written once the
+// scan of the chunk's runs has placed the run. A token keeps its code, depth and
+// raw bit count in one word (code | depth << 16 | raw bits << 24) and its raw
+// bits in another; a blob item is a BLOB_TOKEN with its bit count.
+struct TokenRecorder {
+    static constexpr std::uint32_t BLOB_TOKEN = 0xFF0000u;
+
+    // Default-initialized (each entry is written before it is read): zeroing
+    // them would cost a local store per byte.
+    std::uint32_t tokens[DC_ITEMS_PER_THREAD];
+    std::uint32_t raw[DC_ITEMS_PER_THREAD];
+    const std::uint8_t* blobs[2];
+    std::uint32_t count{0};
+    std::uint32_t num_blobs{0};
     unsigned long long bits{0};
 
-    __device__ void put_blob(const std::uint8_t*, std::uint32_t n_bits) { bits += n_bits; }
+    __device__ void put_blob(const std::uint8_t* blob, std::uint32_t n_bits) {
+        blobs[num_blobs++] = blob;
+        tokens[count] = BLOB_TOKEN;
+        raw[count++] = n_bits;
+        bits += n_bits;
+    }
 
-    __device__ void put_token(std::uint32_t depth, std::uint32_t, std::uint32_t rn, std::uint32_t) {
+    __device__ void put_token(std::uint32_t depth, std::uint32_t code, std::uint32_t rn,
+                              std::uint32_t rw) {
+        tokens[count] = code | depth << 16 | rn << 24;
+        raw[count++] = rw;
         bits += depth + rn;
+    }
+
+    template <typename Sink>
+    __device__ void replay(Sink& sink) const {
+        std::uint32_t blob{0};
+        for (std::uint32_t i{0}; i < count; ++i) {
+            const std::uint32_t t{tokens[i]};
+            if (t == BLOB_TOKEN) {
+                sink.put_blob(blobs[blob++], raw[i]);
+            } else {
+                sink.put_token((t >> 16) & 0xFFu, t & 0xFFFFu, t >> 24, raw[i]);
+            }
+        }
     }
 };
 
 // LSB-first bit packer for a thread's single contiguous run of bits. A run owns a
-// known absolute bit range [pos, end); its interior 32-bit words belong to it
-// alone and are written with plain stores, while the (at most one) word at each
-// end that a run shares with an adjacent run is composed with atomicOr. Since the
-// output region is pre-zeroed and the shared bit sub-ranges are disjoint, the OR
-// reproduces the reference byte layout with two atomics per run instead of one
-// per symbol chunk. Bits are staged in `acc` (valid low bits counted by `fill`);
+// known bit range [pos, end) of a zeroed word buffer; its interior 32-bit words
+// belong to it alone and are written with plain stores, while the (at most one)
+// word at each end that a run shares with an adjacent run is composed with
+// atomicOr. Since the shared bit sub-ranges are disjoint, the OR reproduces the
+// reference byte layout with two atomics per run instead of one per symbol
+// chunk. Bits are staged in `acc` (valid low bits counted by `fill`);
 // each `put` appends up to 32 bits and flushes any completed words. `finish` must
 // be called once after the run's items to emit the trailing partial word.
 struct RunBitWriter {
@@ -466,35 +600,6 @@ struct RunBitWriter {
         }
     }
 };
-
-// End of a section of byte-aligned groups laid out at `group_offsets`, read on
-// the device so that the host never waits for the section total.
-__device__ std::size_t section_end(const std::uint32_t* group_offsets,
-                                   const std::uint32_t* group_sizes, std::size_t num_groups) {
-    return static_cast<std::size_t>(group_offsets[num_groups - 1]) + group_sizes[num_groups - 1];
-}
-
-// The emit kernels compose bits with atomicOr (runs sharing a byte), so the
-// section must start zeroed, up to the 32-bit word the last bits land in (the
-// wrappers' capacities have slack for the padding). A section over `capacity`
-// is neither zeroed nor emitted; the caller detects it from the group sizes.
-constexpr unsigned int ZERO_FILL_THREADS = 256;
-constexpr unsigned int ZERO_FILL_BLOCKS = 256;
-
-__global__ void zero_section_kernel(unsigned int* words, const std::uint32_t* group_offsets,
-                                    const std::uint32_t* group_sizes, std::size_t num_groups,
-                                    std::size_t capacity) {
-    const std::size_t end{section_end(group_offsets, group_sizes, num_groups)};
-    if (end > capacity) {
-        return;
-    }
-    const std::size_t num_words{(end + 3) / 4};
-    const std::size_t stride{static_cast<std::size_t>(gridDim.x) * blockDim.x};
-    for (std::size_t i{static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x};
-         i < num_words; i += stride) {
-        words[i] = 0;
-    }
-}
 
 // A load that sees what other thread blocks wrote before a grid barrier or
 // before publishing a flag: a volatile load bypasses the L1 cache.
@@ -621,114 +726,194 @@ __global__ void dc_group_stats_kernel(const std::int32_t* dc_buf, const std::int
     flush_group_histogram(am_sh, histograms + (num_groups + g) * AC_HISTOGRAM_SIZE);
 }
 
-// Item range [k_lo, k_hi) of group `c` owned by chunk `cb`.
-__device__ void dc_chunk_range(const DcCtx& c, std::uint32_t cb, std::uint32_t& k_lo,
-                               std::uint32_t& k_hi) {
-    const std::uint32_t chunk{(c.m + DC_CHUNKS - 1) / DC_CHUNKS};
-    k_lo = min(cb * chunk, c.m);
-    k_hi = min(k_lo + chunk, c.m);
-}
-
-// This thread's item sub-range [a0, a1) within [k_lo, k_hi).
-__device__ void dc_thread_range(std::uint32_t k_lo, std::uint32_t k_hi, std::uint32_t& a0,
-                                std::uint32_t& a1) {
-    const std::uint32_t len{k_hi - k_lo};
-    const std::uint32_t r{(len + DC_EMIT_THREADS - 1) / DC_EMIT_THREADS};
-    a0 = k_lo + min(threadIdx.x * r, len);
-    a1 = k_lo + min(threadIdx.x * r + r, len);
-}
-
-__global__ void dc_chunk_size_kernel(
-    const std::int32_t* dc, std::uint32_t bw, std::uint32_t bh, std::uint32_t nblocks,
-    std::uint32_t xdg, std::size_t num_groups, const std::int32_t* quant_field,
-    const std::int8_t* acs, const std::int8_t* ytox_map, const std::int8_t* ytob_map,
-    std::uint32_t cmw, const std::size_t* fb_pos, const std::size_t* fb_count,
-    const std::uint8_t* dc_depth, const std::uint16_t* dc_bits, const std::uint8_t* acmeta_depth,
-    const std::uint16_t* acmeta_bits, const std::uint8_t* blob_pre,
-    const std::uint32_t* blob_pre_off, const std::uint32_t* blob_pre_bits,
-    const std::uint8_t* blob_mid, const std::uint32_t* blob_mid_off,
-    const std::uint32_t* blob_mid_bits, std::uint32_t* run_offsets,
-    unsigned long long* chunk_bits) {
-    const std::uint32_t g{blockIdx.x};
-    if (g >= num_groups) {
+// One thread block per chunk slot: every thread records the tokens of its
+// DC_ITEMS_PER_THREAD consecutive items, a block scan of the run lengths places
+// the runs, and the chunk's bits are composed in shared memory and stored to
+// the slot with its bit count. A slot past its group's section is not written.
+__global__ void __launch_bounds__(DC_TOKENIZE_THREADS)
+    dc_tokenize_kernel(DcChunkLayout l, DcSectionInputs in, std::uint32_t* chunk_bits,
+                       unsigned int* chunk_words) {
+    __shared__ unsigned int words[DC_CHUNK_WORDS];
+    const DcChunk chunk{dc_locate_chunk(l, blockIdx.x)};
+    const DcCtx c{build_dc_ctx(chunk.g, l, in)};
+    const std::uint32_t k_lo{chunk.index * DC_CHUNK_ITEMS};
+    if (k_lo >= c.m) {
         return;
     }
-    const DcCtx c{build_dc_ctx(g, dc, bw, bh, nblocks, xdg, quant_field, acs, ytox_map, ytob_map,
-                               cmw, fb_pos, fb_count, dc_depth, dc_bits, acmeta_depth, acmeta_bits,
-                               blob_pre, blob_pre_off, blob_pre_bits, blob_mid, blob_mid_off,
-                               blob_mid_bits)};
-    std::uint32_t k_lo{0};
-    std::uint32_t k_hi{0};
-    dc_chunk_range(c, blockIdx.y, k_lo, k_hi);
-    std::uint32_t a0{0};
-    std::uint32_t a1{0};
-    dc_thread_range(k_lo, k_hi, a0, a1);
-    RunBitCounter run{};
+    for (unsigned int i{threadIdx.x}; i < DC_CHUNK_WORDS; i += DC_TOKENIZE_THREADS) {
+        words[i] = 0;
+    }
+    const std::uint32_t a0{min(k_lo + threadIdx.x * DC_ITEMS_PER_THREAD, c.m)};
+    const std::uint32_t a1{min(a0 + DC_ITEMS_PER_THREAD, c.m)};
+    TokenRecorder run;
     dc_put_items(c, a0, a1, run);
 
     unsigned long long total{0};
-    const unsigned long long run_off{block_scan_exclusive(run.bits, total)};
-    const std::uint32_t chunk{g * DC_CHUNKS + blockIdx.y};
-    run_offsets[chunk * DC_EMIT_THREADS + threadIdx.x] = static_cast<std::uint32_t>(run_off);
+    RunBitWriter w{words, block_scan_exclusive(run.bits, total)};
+    run.replay(w);
+    w.finish();
+    __syncthreads();
+    unsigned int* const slot{chunk_words + static_cast<std::size_t>(blockIdx.x) * DC_CHUNK_WORDS};
+    const auto num_words{static_cast<unsigned int>((total + 31) / 32)};
+    for (unsigned int i{threadIdx.x}; i < num_words; i += DC_TOKENIZE_THREADS) {
+        slot[i] = words[i];
+    }
     if (threadIdx.x == 0) {
-        chunk_bits[chunk] = total;
+        chunk_bits[blockIdx.x] = static_cast<std::uint32_t>(total);
     }
 }
 
-// One block walks the few DcGroups (4 at 4K) in order: the exclusive scan of a
-// group's chunk bit counts gives each chunk's bit offset within the group, and
-// the group byte sizes and offsets come out of the same launch instead of a
-// separate device-wide scan.
-__global__ void dc_chunk_scan_kernel(std::size_t num_groups, const unsigned long long* chunk_bits,
-                                     unsigned long long* chunk_base, std::uint32_t* group_sizes,
-                                     std::uint32_t* group_offsets) {
-    std::uint32_t offset{0};
-    for (std::size_t g{0}; g < num_groups; ++g) {
-        const std::size_t chunk{g * DC_CHUNKS + threadIdx.x};
-        unsigned long long group_bits{0};
-        chunk_base[chunk] = block_scan_exclusive(chunk_bits[chunk], group_bits);
-        const auto size{static_cast<std::uint32_t>((group_bits + 7) / 8)};
-        if (threadIdx.x == 0) {
-            group_sizes[g] = size;
-            group_offsets[g] = offset;
+// Bits [32 * w, 32 * w + 32) of the section, the first of which lies in the
+// chunk of `slot`, which starts at section bit `start`. The bits past the chunk
+// come from the chunks after it; a group's last chunk is followed by zero
+// padding up to the byte where the next group starts.
+__device__ unsigned int dc_section_word(const DcChunkLayout& l, const std::size_t* fb_count,
+                                        const std::uint32_t* chunk_bits,
+                                        const unsigned int* chunk_words, std::uint32_t slot,
+                                        unsigned long long start, std::uint32_t bits,
+                                        unsigned long long w) {
+    const unsigned long long word_begin{32 * w};
+    const unsigned long long rel{word_begin - start};
+    const unsigned int* const data{chunk_words + static_cast<std::size_t>(slot) * DC_CHUNK_WORDS};
+    const auto q{static_cast<std::uint32_t>(rel / 32)};
+    const unsigned int hi{q + 1 < (bits + 31) / 32 ? data[q + 1] : 0u};
+    unsigned int word{__funnelshift_r(data[q], hi, static_cast<std::uint32_t>(rel % 32))};
+    unsigned long long end{start + bits};
+    if (end >= word_begin + 32) {
+        return word;
+    }
+    const std::uint32_t num_groups{l.xdg * l.ydg};
+    DcChunk chunk{dc_locate_chunk(l, slot)};
+    std::uint32_t first{slot - chunk.index};
+    std::uint32_t used{dc_group_chunks(l, chunk.g, fb_count)};
+    while (end < word_begin + 32) {
+        if (++chunk.index == used) {
+            if (++chunk.g == num_groups) {
+                break;
+            }
+            end = (end + 7) / 8 * 8;
+            first = dc_group_first_slot(l, chunk.g);
+            used = dc_group_chunks(l, chunk.g, fb_count);
+            chunk.index = 0;
+            if (end >= word_begin + 32) {
+                break;
+            }
         }
-        offset += size;
+        const std::uint32_t next_bits{chunk_bits[first + chunk.index]};
+        if (next_bits != 0) {
+            word |= chunk_words[static_cast<std::size_t>(first + chunk.index) * DC_CHUNK_WORDS]
+                    << (end - word_begin);
+        }
+        end += next_bits;
     }
+    return word;
 }
 
-__global__ void dc_chunk_emit_kernel(
-    const std::int32_t* dc, std::uint32_t bw, std::uint32_t bh, std::uint32_t nblocks,
-    std::uint32_t xdg, std::size_t num_groups, const std::int32_t* quant_field,
-    const std::int8_t* acs, const std::int8_t* ytox_map, const std::int8_t* ytob_map,
-    std::uint32_t cmw, const std::size_t* fb_pos, const std::size_t* fb_count,
-    const std::uint8_t* dc_depth, const std::uint16_t* dc_bits, const std::uint8_t* acmeta_depth,
-    const std::uint16_t* acmeta_bits, const std::uint8_t* blob_pre,
-    const std::uint32_t* blob_pre_off, const std::uint32_t* blob_pre_bits,
-    const std::uint8_t* blob_mid, const std::uint32_t* blob_mid_off,
-    const std::uint32_t* blob_mid_bits, const std::uint32_t* run_offsets,
-    const unsigned long long* chunk_base, std::uint8_t* out, std::size_t out_capacity,
-    const std::uint32_t* group_sizes, const std::uint32_t* group_offsets) {
-    const std::uint32_t g{blockIdx.x};
-    if (g >= num_groups || section_end(group_offsets, group_sizes, num_groups) > out_capacity) {
+// Every block scans the chunk bit counts of all groups, a warp per group: a
+// group's chunks follow one another, and each group starts at the byte after
+// the previous one. Block 0 stores the group sizes and offsets; a section over
+// `capacity` is not written. Each block then writes the section words that
+// start in its share of the chunk slots, each word whole, so the section needs
+// no zeroing. The dynamic shared memory holds each group's start byte, then
+// for each slot of the share its start bit, its bit count (UNUSED_SLOT past its
+// group's section) and the number of the share's words before it.
+__global__ void __launch_bounds__(DC_PLACE_THREADS)
+    dc_place_kernel(DcChunkLayout l, const std::size_t* fb_count, const std::uint32_t* chunk_bits,
+                    const unsigned int* chunk_words, unsigned int* out, std::size_t capacity,
+                    std::uint32_t* group_sizes, std::uint32_t* group_offsets) {
+    constexpr std::uint32_t UNUSED_SLOT = ~0u;
+    extern __shared__ unsigned long long group_start[];
+    __shared__ unsigned long long section_bytes;
+    const unsigned int lane{threadIdx.x % 32};
+    const unsigned int warp{threadIdx.x / 32};
+    const std::uint32_t num_groups{l.xdg * l.ydg};
+    const std::uint32_t per_block{(l.num_slots + gridDim.x - 1) / gridDim.x};
+    const std::uint32_t s0{blockIdx.x * per_block};
+    unsigned long long* const share_start{group_start + num_groups};
+    auto* const share_bits{reinterpret_cast<std::uint32_t*>(share_start + per_block)};
+    std::uint32_t* const share_words{share_bits + per_block};
+    for (std::uint32_t i{threadIdx.x}; i < per_block; i += DC_PLACE_THREADS) {
+        share_bits[i] = UNUSED_SLOT;
+    }
+    __syncthreads();
+    for (std::uint32_t g{warp}; g < num_groups; g += DC_PLACE_THREADS / 32) {
+        const std::uint32_t first{dc_group_first_slot(l, g)};
+        const std::uint32_t used{dc_group_chunks(l, g, fb_count)};
+        unsigned long long group_bits{0};
+        for (std::uint32_t base{0}; base < used; base += 32) {
+            const std::uint32_t i{base + lane};
+            const std::uint32_t bits{i < used ? chunk_bits[first + i] : 0u};
+            const unsigned long long inclusive{
+                warp_inclusive_sum(static_cast<unsigned long long>(bits), lane)};
+            if (i < used && first + i - s0 < per_block) {
+                share_start[first + i - s0] = group_bits + inclusive - bits;
+                share_bits[first + i - s0] = bits;
+            }
+            group_bits += __shfl_sync(~0u, inclusive, 31);
+        }
+        if (lane == 0) {
+            group_start[g] = (group_bits + 7) / 8;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long offset{0};
+        for (std::uint32_t base{0}; base < num_groups; base += 32) {
+            const std::uint32_t g{base + lane};
+            const unsigned long long size{g < num_groups ? group_start[g] : 0ull};
+            const unsigned long long inclusive{warp_inclusive_sum(size, lane)};
+            if (g < num_groups) {
+                group_start[g] = offset + inclusive - size;
+                if (blockIdx.x == 0) {
+                    group_sizes[g] = static_cast<std::uint32_t>(size);
+                    group_offsets[g] = static_cast<std::uint32_t>(group_start[g]);
+                }
+            }
+            offset += __shfl_sync(~0u, inclusive, 31);
+        }
+        if (lane == 0) {
+            section_bytes = offset;
+        }
+    }
+    __syncthreads();
+    if (section_bytes > capacity) {
         return;
     }
-    const DcCtx c{build_dc_ctx(g, dc, bw, bh, nblocks, xdg, quant_field, acs, ytox_map, ytob_map,
-                               cmw, fb_pos, fb_count, dc_depth, dc_bits, acmeta_depth, acmeta_bits,
-                               blob_pre, blob_pre_off, blob_pre_bits, blob_mid, blob_mid_off,
-                               blob_mid_bits)};
-    std::uint32_t k_lo{0};
-    std::uint32_t k_hi{0};
-    dc_chunk_range(c, blockIdx.y, k_lo, k_hi);
-    std::uint32_t a0{0};
-    std::uint32_t a1{0};
-    dc_thread_range(k_lo, k_hi, a0, a1);
-    const std::uint32_t chunk{g * DC_CHUNKS + blockIdx.y};
-    const unsigned long long start{(static_cast<unsigned long long>(group_offsets[g]) << 3) +
-                                   chunk_base[chunk] +
-                                   run_offsets[chunk * DC_EMIT_THREADS + threadIdx.x]};
-    RunBitWriter w{reinterpret_cast<unsigned int*>(out), start};
-    dc_put_items(c, a0, a1, w);
-    w.finish();
+    unsigned long long num_words{0};
+    for (std::uint32_t base{0}; base < per_block; base += DC_PLACE_THREADS) {
+        const std::uint32_t i{base + threadIdx.x};
+        std::uint32_t words{0};
+        if (i < per_block && share_bits[i] != UNUSED_SLOT) {
+            const unsigned long long start{group_start[dc_locate_chunk(l, s0 + i).g] * 8 +
+                                           share_start[i]};
+            share_start[i] = start;
+            words =
+                static_cast<std::uint32_t>((start + share_bits[i] + 31) / 32 - (start + 31) / 32);
+        }
+        unsigned long long tile_words{0};
+        const unsigned long long before{block_scan_exclusive(words, tile_words)};
+        if (i < per_block) {
+            share_words[i] = static_cast<std::uint32_t>(num_words + before);
+        }
+        num_words += tile_words;
+    }
+    __syncthreads();
+    for (std::uint32_t j{threadIdx.x}; j < num_words; j += DC_PLACE_THREADS) {
+        std::uint32_t lo{0};
+        std::uint32_t hi{per_block};
+        while (hi - lo > 1) {
+            const std::uint32_t mid{(lo + hi) / 2};
+            if (share_words[mid] <= j) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const unsigned long long start{share_start[lo]};
+        const unsigned long long w{(start + 31) / 32 + (j - share_words[lo])};
+        out[w] = dc_section_word(l, fb_count, chunk_bits, chunk_words, s0 + lo, start,
+                                 share_bits[lo], w);
+    }
 }
 
 // --- Coefficient orders (see coeff_order.h) -------------------------------------
@@ -1158,8 +1343,8 @@ constexpr unsigned int AC_CHUNK_THREADS = 128;
 constexpr std::size_t AC_GROUP_ITEMS = AC_GROUP_BLOCKS * AC_GROUP_BLOCKS * 3;
 constexpr int AC_GROUP_CHUNKS = static_cast<int>(AC_GROUP_ITEMS / 32);
 constexpr unsigned int AC_LAYOUT_THREADS = 256;
-static_assert(DC_EMIT_THREADS % 32 == 0 && DC_CHUNKS % 32 == 0 && AC_GROUP_CHUNKS % 32 == 0 &&
-              AC_LAYOUT_THREADS % 32 == 0 && AC_GROUP_CHUNKS <= AC_LAYOUT_THREADS);
+static_assert(AC_GROUP_CHUNKS % 32 == 0 && AC_LAYOUT_THREADS % 32 == 0 &&
+              AC_GROUP_CHUNKS <= AC_LAYOUT_THREADS);
 constexpr unsigned int AC_PACK_MIN_BLOCKS = 10;
 
 // Word offsets in the ac_counter_words buffer: the histogram's chunk counter,
@@ -1805,23 +1990,6 @@ __global__ void cluster_contexts_kernel(const std::uint32_t* context_histograms,
     }
 }
 
-struct DcEncodeScratch {
-    unsigned long long* chunk_bits{nullptr};
-    unsigned long long* chunk_base{nullptr};
-    std::uint32_t* run_offsets{nullptr};
-};
-
-// Layout sized by dc_encode_scratch_bytes; the 64-bit arrays come first so every
-// array is naturally aligned.
-DcEncodeScratch carve_dc_encode_scratch(std::uint8_t* scratch, std::size_t num_groups) {
-    const std::size_t chunks{num_groups * DC_CHUNKS};
-    auto* const chunk_bits{reinterpret_cast<unsigned long long*>(scratch)};
-    return DcEncodeScratch{
-        .chunk_bits = chunk_bits,
-        .chunk_base = chunk_bits + chunks,
-        .run_offsets = reinterpret_cast<std::uint32_t*>(chunk_bits + 2 * chunks)};
-}
-
 }  // namespace
 
 std::size_t ac_num_groups(std::size_t width, std::size_t height) {
@@ -1992,10 +2160,10 @@ std::size_t dc_num_groups(std::size_t width, std::size_t height) {
     return xdg * ydg;
 }
 
+// The chunk bit counts, then the chunk slots.
 std::size_t dc_encode_scratch_bytes(std::size_t width, std::size_t height) {
-    const std::size_t chunks{dc_num_groups(width, height) * DC_CHUNKS};
-    return 2 * chunks * sizeof(unsigned long long) +
-           chunks * DC_EMIT_THREADS * sizeof(std::uint32_t);
+    return static_cast<std::size_t>(dc_chunk_layout(width, height).num_slots) *
+           (1 + DC_CHUNK_WORDS) * sizeof(std::uint32_t);
 }
 
 std::size_t dc_group_stats_scratch_bytes(std::size_t width, std::size_t height) {
@@ -2042,30 +2210,36 @@ bool dc_encode_groups(const std::int32_t* dc, std::size_t width, std::size_t hei
                       std::uint32_t* group_sizes, std::uint32_t* group_offsets,
                       cudaStream_t stream) {
     ensure_constants();
-    const auto bw{static_cast<std::uint32_t>(width / 8)};
-    const auto bh{static_cast<std::uint32_t>(height / 8)};
-    const std::uint32_t nblocks{bw * bh};
-    const auto xdg{static_cast<std::uint32_t>((bw + DC_GROUP_BLOCKS - 1) / DC_GROUP_BLOCKS)};
-    const std::uint32_t cmw{(bw + 7) / 8};
-    const std::size_t num_groups{dc_num_groups(width, height)};
-
-    const DcEncodeScratch s{carve_dc_encode_scratch(scratch, num_groups)};
-
-    const dim3 chunk_grid{static_cast<unsigned int>(num_groups), DC_CHUNKS};
-    dc_chunk_size_kernel<<<chunk_grid, DC_EMIT_THREADS, 0, stream>>>(
-        dc, bw, bh, nblocks, xdg, num_groups, quant_field, acs, ytox_map, ytob_map, cmw,
-        first_block_pos, first_block_counts, dc_depth, dc_bits, acmeta_depth, acmeta_bits, blob_pre,
-        blob_pre_off, blob_pre_bits, blob_mid, blob_mid_off, blob_mid_bits, s.run_offsets,
-        s.chunk_bits);
-    dc_chunk_scan_kernel<<<1, DC_CHUNKS, 0, stream>>>(num_groups, s.chunk_bits, s.chunk_base,
-                                                      group_sizes, group_offsets);
-    zero_section_kernel<<<ZERO_FILL_BLOCKS, ZERO_FILL_THREADS, 0, stream>>>(
-        reinterpret_cast<unsigned int*>(out), group_offsets, group_sizes, num_groups, out_capacity);
-    dc_chunk_emit_kernel<<<chunk_grid, DC_EMIT_THREADS, 0, stream>>>(
-        dc, bw, bh, nblocks, xdg, num_groups, quant_field, acs, ytox_map, ytob_map, cmw,
-        first_block_pos, first_block_counts, dc_depth, dc_bits, acmeta_depth, acmeta_bits, blob_pre,
-        blob_pre_off, blob_pre_bits, blob_mid, blob_mid_off, blob_mid_bits, s.run_offsets,
-        s.chunk_base, out, out_capacity, group_sizes, group_offsets);
+    const DcChunkLayout l{dc_chunk_layout(width, height)};
+    const DcSectionInputs in{.dc = dc,
+                             .quant_field = quant_field,
+                             .acs = acs,
+                             .ytox_map = ytox_map,
+                             .ytob_map = ytob_map,
+                             .fb_pos = first_block_pos,
+                             .fb_count = first_block_counts,
+                             .dc_depth = dc_depth,
+                             .dc_bits = dc_bits,
+                             .acmeta_depth = acmeta_depth,
+                             .acmeta_bits = acmeta_bits,
+                             .blob_pre = blob_pre,
+                             .blob_pre_off = blob_pre_off,
+                             .blob_pre_bits = blob_pre_bits,
+                             .blob_mid = blob_mid,
+                             .blob_mid_off = blob_mid_off,
+                             .blob_mid_bits = blob_mid_bits};
+    auto* const chunk_bits{reinterpret_cast<std::uint32_t*>(scratch)};
+    unsigned int* const chunk_words{chunk_bits + l.num_slots};
+    dc_tokenize_kernel<<<l.num_slots, DC_TOKENIZE_THREADS, 0, stream>>>(l, in, chunk_bits,
+                                                                        chunk_words);
+    const std::uint32_t place_blocks{std::min(DC_PLACE_BLOCKS, l.num_slots)};
+    const std::uint32_t per_block{(l.num_slots + place_blocks - 1) / place_blocks};
+    const std::size_t place_shared{l.xdg * l.ydg * sizeof(unsigned long long) +
+                                   per_block *
+                                       (sizeof(unsigned long long) + 2 * sizeof(std::uint32_t))};
+    dc_place_kernel<<<place_blocks, DC_PLACE_THREADS, place_shared, stream>>>(
+        l, first_block_counts, chunk_bits, chunk_words, reinterpret_cast<unsigned int*>(out),
+        out_capacity, group_sizes, group_offsets);
     return cudaGetLastError() == cudaSuccess;
 }
 

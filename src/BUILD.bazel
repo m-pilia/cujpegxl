@@ -398,6 +398,7 @@ cuda_library(
         ":coeff_order",
         ":dc_predict",
         ":gpu_arch",
+        ":prefix_build",
         ":vardct_layout",
         ":warp_scan",
         "//toolchains/cuda:archs_check",
