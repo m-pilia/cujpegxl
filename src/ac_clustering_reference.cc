@@ -38,11 +38,10 @@ AcClustering cluster_ac_contexts_reference(const std::uint32_t* context_histogra
     std::vector<std::uint32_t> assignment(NUM_CONTEXTS, 0);
     std::uint32_t alphabet{0};
     for (std::size_t i{0}; i < NUM_CONTEXTS; ++i) {
-        AcHistogramRef ref{context_histograms + i * AC_CONTEXT_ALPHABET, 0, 0};
+        AcHistogramRef ref{context_histograms + i * AC_CONTEXT_ALPHABET, 0};
         for (std::size_t s{0}; s < AC_CONTEXT_ALPHABET; ++s) {
             ref.total += ref.bins[s];
             if (ref.bins[s] != 0) {
-                ref.mask |= std::uint64_t{1} << s;
                 alphabet = std::max(alphabet, static_cast<std::uint32_t>(s + 1));
             }
         }
@@ -78,9 +77,16 @@ AcClustering cluster_ac_contexts_reference(const std::uint32_t* context_histogra
             std::vector<std::uint64_t> keys(AC_MAX_CLUSTERS, 0);
             for (std::size_t context : active) {
                 const std::uint32_t j{assignment[context]};
+                const AcHistogramRef& a{contexts[context]};
+                std::int64_t bin_terms{0};
+                for (std::size_t s{0}; s < AC_CONTEXT_ALPHABET; ++s) {
+                    if (a.bins[s] != 0) {
+                        bin_terms += ac_refill_bin_term(
+                            a.bins[s], bin_log2[j * AC_CONTEXT_ALPHABET + s], table.data());
+                    }
+                }
                 const std::uint64_t excess{
-                    ac_refill_excess(contexts[context], total_log2[j],
-                                     bin_log2.data() + j * AC_CONTEXT_ALPHABET, table.data())};
+                    ac_refill_excess(a.total, bin_terms, total_log2[j], table.data())};
                 keys[j] =
                     std::max(keys[j], ac_refill_key(excess, static_cast<std::uint32_t>(context)));
             }
@@ -102,7 +108,7 @@ AcClustering cluster_ac_contexts_reference(const std::uint32_t* context_histogra
                 if (total_log2[j] < 0) {
                     continue;
                 }
-                const std::int64_t cost{ac_coding_cost(contexts[context], total_log2[j],
+                const std::int64_t cost{ac_coding_cost(contexts[context], alphabet, total_log2[j],
                                                        bin_log2.data() + j * AC_CONTEXT_ALPHABET)};
                 if (cost < best) {
                     best = cost;

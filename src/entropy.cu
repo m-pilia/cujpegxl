@@ -1605,49 +1605,59 @@ static_assert(AC_MAX_CLUSTERS == 32, "the assignment kernels take one cluster pe
 constexpr unsigned int CLUSTER_THREADS = 512;
 constexpr std::size_t CLUSTER_HISTOGRAM_WORDS{AC_MAX_CLUSTERS * AC_CONTEXT_ALPHABET};
 
+constexpr std::size_t NUM_CONTEXTS{AC_NUM_CONTEXTS};
+
+constexpr unsigned int STATS_THREADS = 256;
+constexpr std::uint32_t STATS_CONTEXTS_PER_WARP = 8;
+constexpr std::uint32_t STATS_CONTEXTS_PER_BLOCK{STATS_CONTEXTS_PER_WARP * STATS_THREADS / 32};
+
+// The contexts covered by each thread of list_active_contexts.
+constexpr std::uint32_t LIST_SPAN{(NUM_CONTEXTS + CLUSTER_THREADS - 1) / CLUSTER_THREADS};
+static_assert(LIST_SPAN <= 16 && NUM_CONTEXTS < (1u << 16), "a segment packs two 16-bit fields");
+
 struct ClusterScratch {
-    std::uint64_t* masks;
-    // From `refill_keys` (a cluster's ac_refill_key nominee) to `alphabet`, zeroed
+    // From `refill_keys` (a cluster's ac_refill_key nominee) to `claims`, zeroed
     // together before the launch.
     std::uint64_t* refill_keys;
     // The cluster histograms of the initial map and after each Lloyd assignment.
     std::uint32_t* cluster_hist;
     std::uint32_t* arrivals;
     std::uint32_t* alphabet;
+    // The contexts claimed so far by each Lloyd assignment.
+    std::uint32_t* claims;
     std::uint32_t* totals;
     std::uint32_t* first_context;
     std::uint32_t* num_active;
+    // Segment t covers the LIST_SPAN contexts from t * LIST_SPAN: the number of
+    // contexts with tokens before them in its high half, and a flag per context
+    // with tokens in its low half.
+    std::uint32_t* segments;
     std::uint16_t* active;
     std::uint8_t* assignment;
 };
 
-constexpr std::size_t NUM_CONTEXTS{AC_NUM_CONTEXTS};
-
 constexpr std::size_t CLUSTER_ZEROED_BYTES{
     AC_MAX_CLUSTERS * sizeof(std::uint64_t) +
-    ((AC_CLUSTER_LLOYD_ITERATIONS + 1) * CLUSTER_HISTOGRAM_WORDS + 2) * sizeof(std::uint32_t)};
+    ((AC_CLUSTER_LLOYD_ITERATIONS + 1) * CLUSTER_HISTOGRAM_WORDS + 2 +
+     AC_CLUSTER_LLOYD_ITERATIONS) *
+        sizeof(std::uint32_t)};
 
-// Layout sized by ac_cluster_scratch_bytes; the 64-bit arrays come first so every
+// Layout sized by ac_cluster_scratch_bytes; the 64-bit array comes first so every
 // array is naturally aligned.
 ClusterScratch carve_cluster_scratch(std::uint8_t* scratch) {
     ClusterScratch s{};
-    s.masks = reinterpret_cast<std::uint64_t*>(scratch);
-    s.refill_keys = s.masks + NUM_CONTEXTS;
+    s.refill_keys = reinterpret_cast<std::uint64_t*>(scratch);
     s.cluster_hist = reinterpret_cast<std::uint32_t*>(s.refill_keys + AC_MAX_CLUSTERS);
     s.arrivals = s.cluster_hist + (AC_CLUSTER_LLOYD_ITERATIONS + 1) * CLUSTER_HISTOGRAM_WORDS;
     s.alphabet = s.arrivals + 1;
-    s.totals = s.alphabet + 1;
+    s.claims = s.alphabet + 1;
+    s.totals = s.claims + AC_CLUSTER_LLOYD_ITERATIONS;
     s.first_context = s.totals + NUM_CONTEXTS;
     s.num_active = s.first_context + AC_MAX_CLUSTERS;
-    s.active = reinterpret_cast<std::uint16_t*>(s.num_active + 1);
+    s.segments = s.num_active + 1;
+    s.active = reinterpret_cast<std::uint16_t*>(s.segments + CLUSTER_THREADS);
     s.assignment = reinterpret_cast<std::uint8_t*>(s.active + NUM_CONTEXTS);
     return s;
-}
-
-__device__ AcHistogramRef context_ref(const std::uint32_t* context_histograms,
-                                      const ClusterScratch& s, std::uint32_t context) {
-    return AcHistogramRef{context_histograms + context * AC_CONTEXT_ALPHABET, s.totals[context],
-                          s.masks[context]};
 }
 
 // The (value, index) pair of the lowest value, the lowest index among equal
@@ -1663,38 +1673,59 @@ __device__ void warp_argmin(std::int64_t& value, std::uint32_t& index) {
     }
 }
 
-// Warp per context: its token total and the mask of its non-zero bins, the
-// frame's alphabet and the histograms of the ac_initial_cluster map.
-__global__ void context_stats_kernel(const std::uint32_t* context_histograms, ClusterScratch s) {
+// Half a warp per context, each lane loading 4 of its bins: its token total,
+// the frame's alphabet and the histograms of the ac_initial_cluster map. A warp
+// issues the loads of all its contexts before reducing any, so that the
+// reductions wait on none.
+__global__ void __launch_bounds__(STATS_THREADS)
+    context_stats_kernel(const std::uint32_t* context_histograms, ClusterScratch s) {
     static_assert(AC_CONTEXT_ALPHABET == 64);
-    const std::size_t context{(static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) /
-                              32};
-    if (context >= NUM_CONTEXTS) {
-        return;
-    }
+    constexpr std::uint32_t STEPS{STATS_CONTEXTS_PER_WARP / 2};
     const unsigned int lane{threadIdx.x % 32};
-    const std::uint32_t* bins{context_histograms + context * AC_CONTEXT_ALPHABET};
-    const std::uint32_t lo{bins[lane]};
-    const std::uint32_t hi{bins[lane + 32]};
-    const std::uint32_t total{warp_sum(lo + hi)};
-    const std::uint64_t mask{static_cast<std::uint64_t>(__ballot_sync(~0u, lo != 0)) |
-                             (static_cast<std::uint64_t>(__ballot_sync(~0u, hi != 0)) << 32)};
-    std::uint32_t* const initial{s.cluster_hist +
-                                 ac_initial_cluster(static_cast<std::uint32_t>(context)) *
-                                     AC_CONTEXT_ALPHABET};
-    if (lo != 0) {
-        atomicAdd(&initial[lane], lo);
+    const std::uint32_t quad{lane % 16};
+    const std::uint32_t first{blockIdx.x * STATS_CONTEXTS_PER_BLOCK +
+                              threadIdx.x / 32 * STATS_CONTEXTS_PER_WARP + lane / 16};
+    uint4 quads[STEPS];
+#pragma unroll
+    for (std::uint32_t k{0}; k < STEPS; ++k) {
+        const std::uint32_t context{first + 2 * k};
+        quads[k] = context < NUM_CONTEXTS
+                       ? reinterpret_cast<const uint4*>(context_histograms +
+                                                        context * AC_CONTEXT_ALPHABET)[quad]
+                       : uint4{};
     }
-    if (hi != 0) {
-        atomicAdd(&initial[lane + 32], hi);
-    }
-    if (lane == 0) {
-        s.totals[context] = total;
-        s.masks[context] = mask;
-        if (mask != 0) {
-            atomicMax(s.alphabet,
-                      static_cast<std::uint32_t>(64 - __clzll(static_cast<long long>(mask))));
+    std::uint32_t alphabet{0};
+#pragma unroll
+    for (std::uint32_t k{0}; k < STEPS; ++k) {
+        const std::uint32_t context{first + 2 * k};
+        const std::uint32_t bins[4]{quads[k].x, quads[k].y, quads[k].z, quads[k].w};
+        std::uint32_t total{0};
+        for (std::uint32_t i{0}; i < 4; ++i) {
+            total += bins[i];
+            if (bins[i] != 0) {
+                alphabet = max(alphabet, 4 * quad + i + 1);
+            }
         }
+        // Offsets below 16 stay within the context's half warp.
+        for (unsigned int d{8}; d > 0; d >>= 1) {
+            total += __shfl_xor_sync(~0u, total, d);
+        }
+        if (context < NUM_CONTEXTS) {
+            std::uint32_t* const initial{
+                s.cluster_hist + ac_initial_cluster(context) * AC_CONTEXT_ALPHABET + 4 * quad};
+            for (std::uint32_t i{0}; i < 4; ++i) {
+                if (bins[i] != 0) {
+                    atomicAdd(&initial[i], bins[i]);
+                }
+            }
+            if (quad == 0) {
+                s.totals[context] = total;
+            }
+        }
+    }
+    alphabet = warp_max(alphabet);
+    if (lane == 0 && alphabet != 0) {
+        atomicMax(s.alphabet, alphabet);
     }
 }
 
@@ -1729,69 +1760,61 @@ struct ClusterShared {
     std::uint32_t num_moves;
     std::uint32_t rank[AC_MAX_CLUSTERS];
     std::uint32_t inverse[AC_MAX_CLUSTERS];
-    std::uint32_t warp_counts[CLUSTER_THREADS / 32];
     std::uint32_t first_context[AC_MAX_CLUSTERS];
     std::uint32_t context_bins[CLUSTER_THREADS / 32][AC_CONTEXT_ALPHABET];
 };
 
-// Thread block 0 lists the contexts with tokens in context order, while the
-// others wait at the first barrier. Each thread issues the loads of all its
-// rounds' totals before the first round, so that the rounds wait on none.
-__device__ void list_active_contexts(const ClusterScratch& s, ClusterShared& sh) {
-    constexpr unsigned int ROUNDS{(NUM_CONTEXTS + CLUSTER_THREADS - 1) / CLUSTER_THREADS};
-    static_assert(ROUNDS <= 32);
-    std::uint32_t has_tokens{0};
+// Thread block 0 lists the contexts with tokens in context order and records
+// the segments, while the others wait at the first barrier.
+__device__ void list_active_contexts(const ClusterScratch& s) {
+    const std::uint32_t first{threadIdx.x * LIST_SPAN};
+    std::uint32_t flags{0};
 #pragma unroll
-    for (unsigned int round{0}; round < ROUNDS; ++round) {
-        const std::size_t context{round * CLUSTER_THREADS + threadIdx.x};
-        if (context < NUM_CONTEXTS && s.totals[context] != 0) {
-            has_tokens |= 1u << round;
+    for (std::uint32_t k{0}; k < LIST_SPAN; ++k) {
+        if (first + k < NUM_CONTEXTS && s.totals[first + k] != 0) {
+            flags |= 1u << k;
         }
+    }
+    unsigned long long num_active{0};
+    auto slot{static_cast<std::uint32_t>(
+        block_scan_exclusive(static_cast<unsigned long long>(__popc(flags)), num_active))};
+    s.segments[threadIdx.x] = slot << 16 | flags;
+    for (std::uint32_t m{flags}; m != 0; m &= m - 1) {
+        s.active[slot] = static_cast<std::uint16_t>(first + __ffs(static_cast<int>(m)) - 1);
+        ++slot;
     }
     if (threadIdx.x < AC_MAX_CLUSTERS) {
         s.first_context[threadIdx.x] = UINT32_MAX;
     }
-    const unsigned int lane{threadIdx.x % 32};
-    const unsigned int warp{threadIdx.x / 32};
-    std::uint32_t num_active{0};
-    for (unsigned int round{0}; round < ROUNDS; ++round) {
-        const bool flag{((has_tokens >> round) & 1u) != 0};
-        const unsigned int flags{__ballot_sync(~0u, flag)};
-        if (lane == 0) {
-            sh.warp_counts[warp] = static_cast<std::uint32_t>(__popc(flags));
-        }
-        __syncthreads();
-        std::uint32_t slot{num_active +
-                           static_cast<std::uint32_t>(__popc(flags & ((1u << lane) - 1u)))};
-        for (unsigned int w{0}; w < blockDim.x / 32; ++w) {
-            slot += w < warp ? sh.warp_counts[w] : 0;
-            num_active += sh.warp_counts[w];
-        }
-        if (flag) {
-            s.active[slot] = static_cast<std::uint16_t>(round * CLUSTER_THREADS + threadIdx.x);
-        }
-        __syncthreads();
-    }
     if (threadIdx.x == 0) {
-        *s.num_active = num_active;
+        *s.num_active = static_cast<std::uint32_t>(num_active);
     }
 }
 
-// A warp per context with tokens, the same contexts for every assignment, lane
-// j weighing cluster j on the context's bins, staged in the warp's slot of
-// `sh.context_bins` so that every lane reads them from shared memory. The warp
-// then adds the context's histogram to its cluster's in `cluster_hist`, and
-// returns the cluster to `done`.
+// A warp per context with tokens, claimed from `claims` so that the warps end
+// close together, lane j weighing cluster j on the context's bins, staged in the
+// warp's slot of `sh.context_bins` so that every lane reads them from shared
+// memory. The warp then adds the context's histogram to its cluster's in
+// `cluster_hist`, and returns the cluster to `done`.
 template <typename Cost, typename Done>
 __device__ void assign_contexts(const std::uint32_t* context_histograms, const ClusterScratch& s,
-                                ClusterShared& sh, std::uint32_t num_active,
+                                ClusterShared& sh, std::uint32_t num_active, std::uint32_t* claims,
                                 std::uint32_t* cluster_hist, Cost cost, Done done) {
     static_assert(AC_CONTEXT_ALPHABET == 64);
     const unsigned int lane{threadIdx.x % 32};
     std::uint32_t* const bins{sh.context_bins[threadIdx.x / 32]};
-    const std::uint32_t warps{gridDim.x * blockDim.x / 32};
-    for (std::uint32_t a{(blockIdx.x * blockDim.x + threadIdx.x) / 32}; a < num_active;
-         a += warps) {
+    const auto claim = [&]() {
+        std::uint32_t claimed{0};
+        if (lane == 0) {
+            claimed = atomicAdd(claims, 1u);
+        }
+        return claimed;
+    };
+    // Each claim is read only after the previous context's work, which hides its
+    // latency.
+    std::uint32_t a{__shfl_sync(~0u, claim(), 0)};
+    while (a < num_active) {
+        const std::uint32_t next{claim()};
         const std::uint32_t context{load_coherent(&s.active[a])};
         const std::uint32_t lo{context_histograms[context * AC_CONTEXT_ALPHABET + lane]};
         const std::uint32_t hi{context_histograms[context * AC_CONTEXT_ALPHABET + lane + 32]};
@@ -1799,7 +1822,7 @@ __device__ void assign_contexts(const std::uint32_t* context_histograms, const C
         bins[lane] = lo;
         bins[lane + 32] = hi;
         __syncwarp();
-        std::int64_t value{cost(AcHistogramRef{bins, s.totals[context], s.masks[context]}, lane)};
+        std::int64_t value{cost(AcHistogramRef{bins, s.totals[context]}, lane)};
         std::uint32_t index{lane};
         warp_argmin(value, index);
         if (lo != 0) {
@@ -1811,6 +1834,7 @@ __device__ void assign_contexts(const std::uint32_t* context_histograms, const C
         if (lane == 0) {
             done(context, index);
         }
+        a = __shfl_sync(~0u, next, 0);
     }
 }
 
@@ -1832,23 +1856,33 @@ __device__ void cluster_log2(ClusterShared& sh, std::uint32_t alphabet) {
 }
 
 // The refill of the empty clusters (see ac_clustering.h), on the clusters in
-// `sh` and the assignment that produced them. A thread per context reduces its
-// key into its cluster's nominee; after a grid barrier, every thread block
-// ranks the nominees and applies the moves to its own `sh`, so that the next
-// assignment sees them without another barrier.
+// `sh` and the assignment that produced them. A warp per context, lane i
+// summing the terms of bins i and i + 32, reduces the context's key into its
+// cluster's nominee; after a grid barrier, every thread block ranks the
+// nominees and applies the moves to its own `sh`, so that the next assignment
+// sees them without another barrier.
 __device__ void refill_empty_clusters(const std::uint32_t* context_histograms,
                                       const ClusterScratch& s, ClusterShared& sh,
                                       std::uint32_t num_active, std::uint32_t alphabet,
                                       std::uint32_t& barriers) {
-    for (std::uint32_t a{blockIdx.x * blockDim.x + threadIdx.x}; a < num_active;
-         a += gridDim.x * blockDim.x) {
+    static_assert(AC_CONTEXT_ALPHABET == 64);
+    const unsigned int lane{threadIdx.x % 32};
+    for (std::uint32_t a{(blockIdx.x * blockDim.x + threadIdx.x) / 32}; a < num_active;
+         a += gridDim.x * blockDim.x / 32) {
         const std::uint32_t context{load_coherent(&s.active[a])};
         const std::uint32_t cluster{load_coherent(&s.assignment[context])};
-        const std::uint64_t excess{ac_refill_excess(context_ref(context_histograms, s, context),
-                                                    sh.total_log2[cluster], sh.bin_log2[cluster],
-                                                    sh.table)};
-        atomicMax(reinterpret_cast<unsigned long long*>(&s.refill_keys[cluster]),
-                  static_cast<unsigned long long>(ac_refill_key(excess, context)));
+        const auto bin_term = [&](std::uint32_t symbol) -> std::int64_t {
+            const std::uint32_t count{context_histograms[context * AC_CONTEXT_ALPHABET + symbol]};
+            return count != 0 ? ac_refill_bin_term(count, sh.bin_log2[cluster][symbol], sh.table)
+                              : 0;
+        };
+        const std::int64_t bin_terms{warp_sum(bin_term(lane) + bin_term(lane + 32))};
+        if (lane == 0) {
+            const std::uint64_t excess{
+                ac_refill_excess(s.totals[context], bin_terms, sh.total_log2[cluster], sh.table)};
+            atomicMax(reinterpret_cast<unsigned long long*>(&s.refill_keys[cluster]),
+                      static_cast<unsigned long long>(ac_refill_key(excess, context)));
+        }
     }
     grid_barrier(s.arrivals, barriers);
     if (threadIdx.x < 32) {
@@ -1878,7 +1912,6 @@ __device__ void refill_empty_clusters(const std::uint32_t* context_histograms,
     __syncthreads();
     // The moves touch distinct clusters: one nominee per cluster, into distinct
     // empty ones.
-    const unsigned int lane{threadIdx.x % 32};
     for (std::uint32_t m{threadIdx.x / 32}; m < sh.num_moves; m += blockDim.x / 32) {
         for (std::uint32_t sym{lane}; sym < AC_CONTEXT_ALPHABET; sym += 32) {
             const std::uint32_t count{
@@ -1902,7 +1935,7 @@ __global__ void cluster_contexts_kernel(const std::uint32_t* context_histograms,
     }
     std::uint32_t barriers{0};
     if (blockIdx.x == 0) {
-        list_active_contexts(s, sh);
+        list_active_contexts(s);
     }
     grid_barrier(s.arrivals, barriers);
     const std::uint32_t num_active{load_coherent(s.num_active)};
@@ -1922,13 +1955,13 @@ __global__ void cluster_contexts_kernel(const std::uint32_t* context_histograms,
         }
         const bool last{it + 1 == AC_CLUSTER_LLOYD_ITERATIONS};
         assign_contexts(
-            context_histograms, s, sh, num_active,
+            context_histograms, s, sh, num_active, s.claims + it,
             s.cluster_hist + (it + 1) * CLUSTER_HISTOGRAM_WORDS,
             [&](const AcHistogramRef& histogram, unsigned int j) -> std::int64_t {
                 if (sh.total_log2[j] < 0) {
                     return INT64_MAX;
                 }
-                return ac_coding_cost(histogram, sh.total_log2[j], sh.bin_log2[j]);
+                return ac_coding_cost(histogram, alphabet, sh.total_log2[j], sh.bin_log2[j]);
             },
             [&](std::uint32_t context, std::uint32_t cluster) {
                 s.assignment[context] = static_cast<std::uint8_t>(cluster);
@@ -1960,33 +1993,28 @@ __global__ void cluster_contexts_kernel(const std::uint32_t* context_histograms,
     __syncthreads();
     for (std::uint32_t context{blockIdx.x * blockDim.x + threadIdx.x}; context < NUM_CONTEXTS;
          context += gridDim.x * blockDim.x) {
-        std::uint32_t lo{0};
-        std::uint32_t hi{num_active};
-        while (lo < hi) {
-            const std::uint32_t mid{(lo + hi) / 2};
-            if (load_coherent(&s.active[mid]) <= context) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        const std::uint32_t segment{load_coherent(&s.segments[context / LIST_SPAN])};
+        const std::uint32_t with_tokens{
+            (segment >> 16) +
+            static_cast<std::uint32_t>(__popc(segment & ((2u << (context % LIST_SPAN)) - 1)))};
         out->context_map[context] = static_cast<std::uint8_t>(
-            lo == 0 ? 0 : sh.rank[load_coherent(&s.assignment[load_coherent(&s.active[lo - 1])])]);
+            with_tokens == 0
+                ? 0
+                : sh.rank[load_coherent(&s.assignment[load_coherent(&s.active[with_tokens - 1])])]);
     }
-    if (blockIdx.x == 0) {
-        const std::uint32_t* const clusters{s.cluster_hist +
-                                            AC_CLUSTER_LLOYD_ITERATIONS * CLUSTER_HISTOGRAM_WORDS};
-        for (std::uint32_t i{threadIdx.x}; i < CLUSTER_HISTOGRAM_WORDS; i += blockDim.x) {
-            const std::size_t r{i / AC_CONTEXT_ALPHABET};
-            out->histograms[i] =
-                r < num_clusters
-                    ? load_coherent(
-                          &clusters[sh.inverse[r] * AC_CONTEXT_ALPHABET + i % AC_CONTEXT_ALPHABET])
-                    : 0;
-        }
-        if (threadIdx.x == 0) {
-            out->num_clusters = max(num_clusters, 1u);
-        }
+    const std::uint32_t* const clusters{s.cluster_hist +
+                                        AC_CLUSTER_LLOYD_ITERATIONS * CLUSTER_HISTOGRAM_WORDS};
+    for (std::uint32_t i{blockIdx.x * blockDim.x + threadIdx.x}; i < CLUSTER_HISTOGRAM_WORDS;
+         i += gridDim.x * blockDim.x) {
+        const std::size_t r{i / AC_CONTEXT_ALPHABET};
+        out->histograms[i] =
+            r < num_clusters
+                ? load_coherent(
+                      &clusters[sh.inverse[r] * AC_CONTEXT_ALPHABET + i % AC_CONTEXT_ALPHABET])
+                : 0;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out->num_clusters = max(num_clusters, 1u);
     }
 }
 
@@ -2126,9 +2154,8 @@ bool ac_pack_tokens(const std::int8_t* acs, const std::uint32_t* token_records, 
 }
 
 std::size_t ac_cluster_scratch_bytes() {
-    return NUM_CONTEXTS * (sizeof(std::uint64_t) + sizeof(std::uint32_t) + sizeof(std::uint16_t) +
-                           sizeof(std::uint8_t)) +
-           CLUSTER_ZEROED_BYTES + (AC_MAX_CLUSTERS + 1) * sizeof(std::uint32_t);
+    return NUM_CONTEXTS * (sizeof(std::uint32_t) + sizeof(std::uint16_t) + sizeof(std::uint8_t)) +
+           CLUSTER_ZEROED_BYTES + (AC_MAX_CLUSTERS + 1 + CLUSTER_THREADS) * sizeof(std::uint32_t);
 }
 
 bool ac_cluster_contexts(const std::uint32_t* context_histograms, std::uint8_t* scratch,
@@ -2142,9 +2169,9 @@ bool ac_cluster_contexts(const std::uint32_t* context_histograms, std::uint8_t* 
     if (cudaMemsetAsync(s.refill_keys, 0, CLUSTER_ZEROED_BYTES, stream) != cudaSuccess) {
         return false;
     }
-    context_stats_kernel<<<static_cast<unsigned int>((NUM_CONTEXTS * 32 + CLUSTER_THREADS - 1) /
-                                                     CLUSTER_THREADS),
-                           CLUSTER_THREADS, 0, stream>>>(context_histograms, s);
+    context_stats_kernel<<<static_cast<unsigned int>((NUM_CONTEXTS + STATS_CONTEXTS_PER_BLOCK - 1) /
+                                                     STATS_CONTEXTS_PER_BLOCK),
+                           STATS_THREADS, 0, stream>>>(context_histograms, s);
     void* args[]{&context_histograms, &s, &clustering};
     return cudaLaunchCooperativeKernel(reinterpret_cast<void*>(&cluster_contexts_kernel),
                                        dim3{static_cast<unsigned int>(wave)}, dim3{CLUSTER_THREADS},

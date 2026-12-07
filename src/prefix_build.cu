@@ -40,13 +40,6 @@ __device__ unsigned int lanemask_lt(unsigned int lane) {
     return (1u << lane) - 1u;
 }
 
-__device__ std::uint32_t warp_max(std::uint32_t v) {
-    for (unsigned int d{16}; d != 0; d >>= 1) {
-        v = max(v, __shfl_xor_sync(FULL_MASK, v, d));
-    }
-    return v;
-}
-
 // LSB-first bit writer into a zeroed shared word buffer from an arbitrary bit
 // position. Bits are composed with atomicOr, so writers over disjoint bit ranges
 // may share boundary words and run concurrently. When all lanes of a warp run

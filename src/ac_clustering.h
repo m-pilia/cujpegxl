@@ -89,14 +89,6 @@ CUJPEGXL_ACC_HD inline int ac_floor_log2(std::uint32_t x) {
 #endif
 }
 
-CUJPEGXL_ACC_HD inline int ac_lowest_bit(std::uint64_t mask) {
-#if defined(__CUDA_ARCH__)
-    return __ffsll(static_cast<long long>(mask)) - 1;
-#else
-    return __builtin_ctzll(mask);
-#endif
-}
-
 // log2(x) for x >= 1.
 CUJPEGXL_ACC_HD inline std::int32_t ac_fixed_log2(std::uint32_t x, const std::int32_t* table) {
     constexpr int REM_BITS{12};
@@ -115,12 +107,10 @@ CUJPEGXL_ACC_HD inline std::int64_t ac_times_log2(std::uint32_t x, std::int32_t 
                                      static_cast<std::uint32_t>(log2));
 }
 
-// A histogram of AC_CONTEXT_ALPHABET bins with its total and the mask of its
-// non-zero bins.
+// A histogram of AC_CONTEXT_ALPHABET bins with its total.
 struct AcHistogramRef {
     const std::uint32_t* bins;
     std::uint32_t total;
-    std::uint64_t mask;
 };
 
 // The log2 terms of a cluster's smoothed probabilities (n + 1/2) / (total +
@@ -138,34 +128,39 @@ CUJPEGXL_ACC_HD inline std::int32_t ac_smoothed_total_log2(std::uint32_t total,
     return ac_fixed_log2(2 * total + alphabet, table);
 }
 
-// The size of `a` entropy-coded with the distribution of a cluster, given the
-// ac_smoothed_total_log2 and ac_smoothed_bin_log2 of the cluster.
-CUJPEGXL_ACC_HD inline std::int64_t ac_coding_cost(const AcHistogramRef& a,
+// The size of `a`, whose symbols are below `alphabet`, entropy-coded with the
+// distribution of a cluster, given the ac_smoothed_total_log2 and
+// ac_smoothed_bin_log2 of the cluster. Empty bins add nothing, and summing them
+// anyway keeps the iterations independent of each other.
+CUJPEGXL_ACC_HD inline std::int64_t ac_coding_cost(const AcHistogramRef& a, std::uint32_t alphabet,
                                                    std::int32_t cluster_total_log2,
                                                    const std::int32_t* cluster_bin_log2) {
     std::int64_t cost{ac_times_log2(a.total, cluster_total_log2)};
-    for (std::uint64_t m{a.mask}; m != 0; m &= m - 1) {
-        const int s{ac_lowest_bit(m)};
+#pragma unroll 4
+    for (std::uint32_t s{0}; s < alphabet; ++s) {
         cost -= ac_times_log2(a.bins[s], cluster_bin_log2[s]);
     }
     return cost;
 }
 
-// The bits `a` loses coded with a cluster's distribution instead of its own: its
-// ac_coding_cost minus its entropy, at least 0, in AC_EXCESS_FRAC_BITS fixed
-// point. Below 2^45 for the 2^27 tokens of the largest frames.
+// The bits a histogram loses coded with a cluster's distribution instead of its
+// own: its ac_coding_cost minus its entropy, at least 0, in AC_EXCESS_FRAC_BITS
+// fixed point, from its total and the sum of ac_refill_bin_term over its
+// non-zero bins. Below 2^45 for the 2^27 tokens of the largest frames.
 inline constexpr int AC_EXCESS_FRAC_BITS = 13;
 
-CUJPEGXL_ACC_HD inline std::uint64_t ac_refill_excess(const AcHistogramRef& a,
+CUJPEGXL_ACC_HD inline std::int64_t ac_refill_bin_term(std::uint32_t count,
+                                                       std::int32_t cluster_bin_log2,
+                                                       const std::int32_t* table) {
+    return ac_times_log2(count, ac_fixed_log2(count, table)) -
+           ac_times_log2(count, cluster_bin_log2);
+}
+
+CUJPEGXL_ACC_HD inline std::uint64_t ac_refill_excess(std::uint32_t total, std::int64_t bin_terms,
                                                       std::int32_t cluster_total_log2,
-                                                      const std::int32_t* cluster_bin_log2,
                                                       const std::int32_t* table) {
-    std::int64_t entropy{ac_times_log2(a.total, ac_fixed_log2(a.total, table))};
-    for (std::uint64_t m{a.mask}; m != 0; m &= m - 1) {
-        const int s{ac_lowest_bit(m)};
-        entropy -= ac_times_log2(a.bins[s], ac_fixed_log2(a.bins[s], table));
-    }
-    const std::int64_t excess{ac_coding_cost(a, cluster_total_log2, cluster_bin_log2) - entropy};
+    const std::int64_t excess{ac_times_log2(total, cluster_total_log2) -
+                              ac_times_log2(total, ac_fixed_log2(total, table)) + bin_terms};
     return excess > 0
                ? static_cast<std::uint64_t>(excess) >> (AC_COST_FRAC_BITS - AC_EXCESS_FRAC_BITS)
                : 0;
