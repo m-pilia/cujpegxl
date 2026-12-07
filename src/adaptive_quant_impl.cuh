@@ -106,23 +106,12 @@ __device__ inline void compare_swap(float& lo, float& hi) {
 }
 
 // Replaces the ascending m0..m3 with the four smallest values, ascending, of
-// them and the ascending m0..m3 of lane (lane ^ lane_mask). Both lanes end with
-// the same values.
-__device__ inline void merge_min4_xor(float& m0, float& m1, float& m2, float& m3, int lane_mask) {
-    const float p0{__shfl_xor_sync(0xffffffffu, m0, lane_mask)};
-    const float p1{__shfl_xor_sync(0xffffffffu, m1, lane_mask)};
-    const float p2{__shfl_xor_sync(0xffffffffu, m2, lane_mask)};
-    const float p3{__shfl_xor_sync(0xffffffffu, m3, lane_mask)};
-    // Pairing ascending with descending keeps the four smallest as a bitonic
-    // sequence, which two compare-swap stages sort.
-    m0 = fminf(m0, p3);
-    m1 = fminf(m1, p2);
-    m2 = fminf(m2, p1);
-    m3 = fminf(m3, p0);
-    compare_swap(m0, m2);
-    compare_swap(m1, m3);
-    compare_swap(m0, m1);
+// them and v.
+__device__ inline void insert_min4(float v, float& m0, float& m1, float& m2, float& m3) {
+    m3 = fminf(m3, v);
     compare_swap(m2, m3);
+    compare_swap(m1, m2);
+    compare_swap(m0, m1);
 }
 
 }  // namespace cujpegxl

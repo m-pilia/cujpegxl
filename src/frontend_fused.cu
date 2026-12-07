@@ -46,8 +46,6 @@ constexpr int FRONTEND_THREADS = 256;
 static_assert(FRONTEND_THREADS == 32 * CELLS && TILE_PX == 32);
 constexpr int HALO_COLUMN_SAMPLES = 2 * HALO * PAD;
 static_assert(HALO_COLUMN_SAMPLES <= FRONTEND_THREADS);
-// The erosion takes four lanes per cell.
-static_assert(FRONTEND_THREADS == 4 * CELLS * CELLS);
 // The raw X and B planes stay resident from the load to the X/B gaborish at
 // RESIDENT_X_B_OFFSET; the buffers local to each phase lie below them. With
 // HALF2_FRONTEND they are one plane of half2 (X, B) pairs.
@@ -133,55 +131,38 @@ __device__ inline float lane_group_sum(float v) {
     return v;
 }
 
-// Full-mask warp sums of a, b and c as one reduce-scatter: the result is the sum
-// of a on lane 0, of b on lane 8 and of c on lane 16. Each sum pairs lanes like
-// a halving tree v[i] += v[i + s] for s = 16..1 (xor partners form the same
-// pairs, and the adds are commutative and non-contractible), so callers can
-// reproduce a shared-memory tree reduction bit for bit.
-__device__ inline float warp_reduce_sum3(float a, float b, float c, int lane) {
-    // At s = 16 the lower half keeps a and the upper half c, while b is summed
-    // on every lane; at s = 8 the lanes with bit 3 set take over b.
-    const bool upper{(lane & 16) != 0};
-    float v{__fadd_rn(upper ? c : a, __shfl_xor_sync(0xffffffffu, upper ? a : c, 16))};
-    b = __fadd_rn(b, __shfl_xor_sync(0xffffffffu, b, 16));
-    const bool keeps_b{(lane & 8) != 0};
-    v = __fadd_rn(keeps_b ? b : v, __shfl_xor_sync(0xffffffffu, keeps_b ? v : b, 8));
-    for (int off{4}; off > 0; off >>= 1) {
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, off));
-    }
-    return v;
-}
-
-// Neighbour k (row-major in the 3x3 neighbourhood) of pre-erosion cell (cx, cy),
-// clamped to the tile (the seam approximation).
-__device__ inline float erosion_neighbour(const float* __restrict__ pre, int cx, int cy, int k) {
-    const int x{min(max(cx + k % 3 - 1, 0), CELLS - 1)};
-    const int y{min(max(cy + k / 3 - 1, 0), CELLS - 1)};
-    return pre[y * CELLS + x];
-}
-
-// FuzzyErosion of all pre-erosion cells: the weighted sum of the four smallest
-// values in each cell's 3x3 neighbourhood. Four lanes share a cell, each sorting
-// up to three of the nine neighbours, and two butterfly merges give all four
-// lanes the cell's four smallest values. These do not depend on how the
-// neighbours are split, and the weighted sum keeps its order.
-__device__ void erode_cells(const float* __restrict__ pre, float* __restrict__ eroded, int tid,
+// FuzzyErosion of all pre-erosion cells by one warp: the weighted sum of the
+// four smallest values in each cell's 3x3 neighbourhood, clamped to the tile
+// (the seam approximation). Lane l takes the cells of column l % CELLS in rows
+// l / CELLS and l / CELLS + CELLS / 2.
+__device__ void erode_cells(const float* __restrict__ pre, float* __restrict__ eroded, int lane,
                             float km0, float km1, float km2, float km3) {
-    const int cell{tid / 4};
-    const int part{tid % 4};
-    const int cx{cell % CELLS};
-    const int cy{cell / CELLS};
-    float m0{erosion_neighbour(pre, cx, cy, part)};
-    float m1{erosion_neighbour(pre, cx, cy, part + 4)};
-    float m2{part == 0 ? erosion_neighbour(pre, cx, cy, 8) : INFINITY};
-    float m3{INFINITY};
-    compare_swap(m0, m1);
-    compare_swap(m1, m2);
-    compare_swap(m0, m1);
-    merge_min4_xor(m0, m1, m2, m3, 1);
-    merge_min4_xor(m0, m1, m2, m3, 2);
-    if (part == 0) {
-        eroded[cell] = km0 * m0 + km1 * m1 + km2 * m2 + km3 * m3;
+    static_assert(CELLS * CELLS == 2 * 32);
+    const int cx{lane % CELLS};
+    const int columns[3]{max(cx - 1, 0), cx, min(cx + 1, CELLS - 1)};
+#pragma unroll
+    for (int half{0}; half < 2; ++half) {
+        const int cy{lane / CELLS + half * CELLS / 2};
+        const int rows[3]{max(cy - 1, 0) * CELLS, cy * CELLS, min(cy + 1, CELLS - 1) * CELLS};
+        float v[9];
+#pragma unroll
+        for (int k{0}; k < 9; ++k) {
+            v[k] = pre[rows[k / 3] + columns[k % 3]];
+        }
+        float m0{v[0]};
+        float m1{v[1]};
+        float m2{v[2]};
+        float m3{v[3]};
+        compare_swap(m0, m1);
+        compare_swap(m2, m3);
+        compare_swap(m0, m2);
+        compare_swap(m1, m3);
+        compare_swap(m1, m2);
+#pragma unroll
+        for (int k{4}; k < 9; ++k) {
+            insert_min4(v[k], m0, m1, m2, m3);
+        }
+        eroded[cy * CELLS + cx] = km0 * m0 + km1 * m1 + km2 * m2 + km3 * m3;
     }
 }
 
@@ -301,6 +282,62 @@ constexpr bool DCT_MMA{COMPILED_FP16_MATH};
 // With fp16_math, parts of the adaptive quantization and the X/B gaborish run
 // in half2 arithmetic, whose throughput on sm_61 is 1/64 of FP32.
 constexpr bool HALF2_FRONTEND{COMPILED_FP16_MATH};
+
+// A pixel's adaptive quantization modulation terms, or their sums over pixels.
+struct AqTerms {
+    float hf;
+    float gamma;
+    float blue;
+};
+
+__device__ inline AqTerms add_terms(AqTerms a, AqTerms b) {
+    return {__fadd_rn(a.hf, b.hf), __fadd_rn(a.gamma, b.gamma), __fadd_rn(a.blue, b.blue)};
+}
+
+// The terms of a pixel with luma y and chroma xb, given the luma of its right
+// and lower neighbours, which count only inside the pixel's block.
+__device__ inline AqTerms aq_pixel_terms(float y, float2 xb, float right, float below,
+                                         bool has_right, bool has_below) {
+    constexpr float valmin{0.0206f};
+    float hf{0.0f};
+    if (has_right) {
+        hf += fminf(valmin, fabsf(y - right));
+    }
+    if (has_below) {
+        hf += fminf(valmin, fabsf(y - below));
+    }
+
+    constexpr float kBias{0.16f};
+    const float iny{y + kBias};
+    const float gamma{HALF2_FRONTEND ? inverse_ratio_cbrt_gamma_sum(iny - xb.x, iny + xb.x)
+                                     : ratio_cbrt_gamma<true>(iny - xb.x) +
+                                           ratio_cbrt_gamma<true>(iny + xb.x)};
+
+    constexpr float kLimit{0.027121074570634722f};
+    constexpr float kOffset{0.084381641171960495f};
+    const float pye{y + kOffset + fabsf(xb.x)};
+    const float blue{xb.y > pye ? fminf(xb.y - pye, kLimit) : 0.0f};
+    return {hf, gamma, blue};
+}
+
+// Sums of t.hf, t.gamma and t.blue over each aligned group of 8 lanes as one
+// reduce-scatter: the result is the hf sum on the group's lane 0, the gamma sum
+// on lane 2 and the blue sum on lane 4. Each sum pairs lanes like a halving tree
+// v[i] += v[i + s] for s = 4..1 (xor partners form the same pairs, and the adds
+// are commutative and non-contractible), so callers can reproduce a
+// shared-memory tree reduction bit for bit.
+__device__ inline float lane_group8_sum3(AqTerms t, int lane) {
+    // At s = 4 the lower half keeps hf and the upper half blue, while gamma is
+    // summed on every lane; at s = 2 the lanes with bit 1 set take over gamma.
+    const bool upper{(lane & 4) != 0};
+    float v{
+        __fadd_rn(upper ? t.blue : t.hf, __shfl_xor_sync(0xffffffffu, upper ? t.hf : t.blue, 4))};
+    const float gamma{__fadd_rn(t.gamma, __shfl_xor_sync(0xffffffffu, t.gamma, 4))};
+    const bool keeps_gamma{(lane & 2) != 0};
+    v = __fadd_rn(keeps_gamma ? gamma : v,
+                  __shfl_xor_sync(0xffffffffu, keeps_gamma ? v : gamma, 2));
+    return __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+}
 
 // Not const: a const table is placed in the constant bank, whose loads
 // serialize over the lanes' distinct addresses.
@@ -983,21 +1020,35 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     }
     __syncthreads();
 
-    // Pre-erosion cells: 0.25 * sum of the 4x4 pixel diffs (Laplacian of Y).
-    // Warp w takes cell row w, and lane x sums the four terms of tile column x
-    // (in pairs of rows with HALF2_FRONTEND); the four lanes of a cell then combine
-    // their column sums.
+    // Pre-erosion cells (0.25 * sum of the 4x4 pixel diffs, Laplacian of Y) and
+    // the adaptive quantization pixel terms. Warp w takes cell row w, which is
+    // the upper (even w) or lower (odd w) half of block row w / 2, and lane x
+    // tile column x, so the eight lanes of block column x / 8 hold a half-block.
+    // Lane x sums the four pre-erosion terms of its column (in pairs of rows
+    // with HALF2_FRONTEND), and the four lanes of a cell then combine their
+    // column sums. Every pixel modulation term is an additive reduction over the
+    // block's 64 pixels, reduced in two half-blocks; each lane adds its rows dy
+    // and dy + 2, then the two pairs, as a halving tree over the rows would.
     {
         const int lx{lane + HALO};
+        const bool has_right{lane % 8 < 7};
+        const bool lower_half{warp % 2 != 0};
         float sum{0.0f};
         float even_y{};
         float even_lap{};
+        AqTerms row_pairs[2];
 #pragma unroll
         for (int dy{0}; dy < 4; ++dy) {
-            const int ly{4 * warp + dy + HALO};
-            const float yv{sh_y[ly * PAD + lx]};
-            const float base{0.25f * (sh_y[(ly + 1) * PAD + lx] + sh_y[(ly - 1) * PAD + lx] +
-                                      sh_y[ly * PAD + lx - 1] + sh_y[ly * PAD + lx + 1])};
+            const int idx{(4 * warp + dy + HALO) * PAD + lx};
+            const float yv{sh_y[idx]};
+            const float below{sh_y[idx + PAD]};
+            const float right{sh_y[idx + 1]};
+            const float base{0.25f * (below + sh_y[idx - PAD] + sh_y[idx - 1] + right)};
+            const float2 xb{HALF2_FRONTEND ? __half22float2(raw_xb[idx])
+                                           : float2{raw_x[idx], raw_b[idx]}};
+            const AqTerms terms{
+                aq_pixel_terms(yv, xb, right, below, has_right, dy < 3 || !lower_half)};
+            row_pairs[dy % 2] = dy < 2 ? terms : add_terms(row_pairs[dy % 2], terms);
             if constexpr (HALF2_FRONTEND) {
                 if (dy % 2 == 0) {
                     even_y = yv;
@@ -1017,90 +1068,50 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
         if (lane % 4 == 0) {
             sh_pre[warp * CELLS + lane / 4] = 0.25f * sum;
         }
-    }
-    __syncthreads();
-
-    // The AQ loop below does not read the eroded cells, so the barrier after it
-    // also covers this step.
-    erode_cells(sh_pre, sh_eroded, tid, km0, km1, km2, km3);
-
-    // Adaptive quant integer. Every pixel modulation term is an additive
-    // reduction over the block's 64 pixels, reduced as two half-blocks of four
-    // pixel rows with one warp each; the eight warps take the 32 half-blocks of
-    // the tile in turn. Thread lb then combines block lb's half-block sums and
-    // its four eroded cells.
-    for (int hb{tid / 32}; hb < 2 * TB * TB; hb += FRONTEND_THREADS / 32) {
-        const int lb{hb / 2};
-        const int half{hb % 2};
-        const int lbx{lb % TB};
-        const int lby{lb / TB};
-        if (lbx >= tile_bw || lby >= tile_bh) {
-            continue;
-        }
-        const int fx{lane % 8};
-        const int fy{4 * half + lane / 8};
-        const int idx{(lby * 8 + fy + HALO) * PAD + lbx * 8 + fx + HALO};
-        const float yv{sh_y[idx]};
-        const float2 xb{HALF2_FRONTEND ? __half22float2(raw_xb[idx])
-                                       : float2{raw_x[idx], raw_b[idx]}};
-        const float xv{xb.x};
-        const float bv{xb.y};
-
-        constexpr float valmin{0.0206f};
-        float hf_part{0.0f};
-        if (fx < 7) {
-            hf_part += fminf(valmin, fabsf(yv - sh_y[idx + 1]));
-        }
-        if (fy < 7) {
-            hf_part += fminf(valmin, fabsf(yv - sh_y[idx + PAD]));
-        }
-
-        constexpr float kBias{0.16f};
-        const float iny{yv + kBias};
-        const float gamma_part{HALF2_FRONTEND ? inverse_ratio_cbrt_gamma_sum(iny - xv, iny + xv)
-                                              : ratio_cbrt_gamma<true>(iny - xv) +
-                                                    ratio_cbrt_gamma<true>(iny + xv)};
-
-        constexpr float kLimit{0.027121074570634722f};
-        constexpr float kOffset{0.084381641171960495f};
-        const float pye{yv + kOffset + fabsf(xv)};
-        const float blue_part{bv > pye ? fminf(bv - pye, kLimit) : 0.0f};
-
-        const float red{warp_reduce_sum3(hf_part, gamma_part, blue_part, lane)};
-        if (lane < 24 && lane % 8 == 0) {
-            sh_red[hb * 3 + lane / 8] = red;
+        const float red{lane_group8_sum3(add_terms(row_pairs[0], row_pairs[1]), lane)};
+        if (lane % 2 == 0 && lane % 8 < 6) {
+            const int hb{2 * ((warp / 2) * TB + lane / 8) + warp % 2};
+            sh_red[hb * 3 + lane % 8 / 2] = red;
         }
     }
     __syncthreads();
-    if (tid < TB * TB) {
-        const int lbx{tid % TB};
-        const int lby{tid / TB};
-        if (lbx < tile_bw && lby < tile_bh) {
-            const float* red{sh_red + tid * 6};
-            const float hf_sum{red[0] + red[3]};
-            const float gamma_overall{(red[1] + red[4]) * (0.5f / 64.0f)};
-            float blue_sum{red[2] + red[5]};
-            const float* eroded{sh_eroded + 2 * lby * CELLS + 2 * lbx};
-            const float aq{(eroded[0] + eroded[CELLS]) + (eroded[1] + eroded[CELLS + 1])};
 
-            constexpr float kLimit{0.027121074570634722f};
-            if (blue_sum >= 32.0f * kLimit) {
-                blue_sum = 64.0f * kLimit - blue_sum;
+    // Warp 0 erodes the cells and combines each block's terms while the other
+    // warps start gaborish Y, which reads none of the buffers they share.
+    if (warp == 0) {
+        erode_cells(sh_pre, sh_eroded, lane, km0, km1, km2, km3);
+        __syncwarp();
+        // Thread lb combines block lb's half-block sums and its four eroded cells.
+        if (tid < TB * TB) {
+            const int lbx{tid % TB};
+            const int lby{tid / TB};
+            if (lbx < tile_bw && lby < tile_bh) {
+                const float* red{sh_red + tid * 6};
+                const float hf_sum{red[0] + red[3]};
+                const float gamma_overall{(red[1] + red[4]) * (0.5f / 64.0f)};
+                float blue_sum{red[2] + red[5]};
+                const float* eroded{sh_eroded + 2 * lby * CELLS + 2 * lbx};
+                const float aq{(eroded[0] + eroded[CELLS]) + (eroded[1] + eroded[CELLS + 1])};
+
+                constexpr float kLimit{0.027121074570634722f};
+                if (blue_sum >= 32.0f * kLimit) {
+                    blue_sum = 64.0f * kLimit - blue_sum;
+                }
+                constexpr float kMaxLimit{15.398788439047934f};
+                if (blue_sum >= kMaxLimit * kLimit) {
+                    blue_sum = kMaxLimit * kLimit;
+                }
+
+                float ov{compute_mask(aq)};
+                ov += hf_sum * -0.38f + 0.42f;
+                ov += 0.1005613337192697f * log2f(gamma_overall);
+                ov += blue_sum * 0.14207000358439159f;
+
+                const float qval{expf(ov) * mul_pb + add_pb};
+                adaptive_field[(tby0 + static_cast<std::size_t>(lby)) * bw + tbx0 +
+                               static_cast<std::size_t>(lbx)] = qval;
+                atomicAdd(&field_histogram[field_bin(qval)], 1u);
             }
-            constexpr float kMaxLimit{15.398788439047934f};
-            if (blue_sum >= kMaxLimit * kLimit) {
-                blue_sum = kMaxLimit * kLimit;
-            }
-
-            float ov{compute_mask(aq)};
-            ov += hf_sum * -0.38f + 0.42f;
-            ov += 0.1005613337192697f * log2f(gamma_overall);
-            ov += blue_sum * 0.14207000358439159f;
-
-            const float qval{expf(ov) * mul_pb + add_pb};
-            adaptive_field[(tby0 + static_cast<std::size_t>(lby)) * bw + tbx0 +
-                           static_cast<std::size_t>(lbx)] = qval;
-            atomicAdd(&field_histogram[field_bin(qval)], 1u);
         }
     }
 
