@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_shared_library")
+load("//packaging:static_archive.bzl", "static_archive")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -26,5 +27,13 @@ cc_shared_library(
         "-Wl,--version-script=$(location cujpegxl.lds)",
         "-Wl,-soname,libcujpegxl.so.1",
     ],
+    deps = ["//src:cujpegxl_lib"],
+)
+
+static_archive(
+    name = "cujpegxl_static",
+    archive_name = "libcujpegxl.a",
+    shared_library = ":cujpegxl",
+    version_script = "cujpegxl.lds",
     deps = ["//src:cujpegxl_lib"],
 )

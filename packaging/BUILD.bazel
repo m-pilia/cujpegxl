@@ -8,6 +8,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@cujpegxl_version//:version.bzl", "VERSION")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_python//python:defs.bzl", "py_binary")
 load(":release.bzl", "release_install_tree")
 
 SOVERSION = "1"
@@ -16,6 +17,12 @@ STAMP = {
     "@SOVERSION@": SOVERSION,
     "@VERSION@": VERSION,
 }
+
+py_binary(
+    name = "static_archive",
+    srcs = ["static_archive.py"],
+    visibility = ["//:__pkg__"],
+)
 
 expand_template(
     name = "config_cmake",
@@ -38,6 +45,13 @@ expand_template(
     template = "cujpegxl.pc.in",
 )
 
+expand_template(
+    name = "pkgconfig_static",
+    out = "cujpegxl-static.pc",
+    substitutions = STAMP,
+    template = "cujpegxl-static.pc.in",
+)
+
 pkg_files(
     name = "pkg_headers",
     srcs = ["//:include/cujpegxl/cujpegxl.h"],
@@ -47,7 +61,10 @@ pkg_files(
 
 pkg_files(
     name = "pkg_lib",
-    srcs = ["//:cujpegxl"],
+    srcs = [
+        "//:cujpegxl",
+        "//:cujpegxl_static",
+    ],
     prefix = "lib",
     renames = {"//:cujpegxl": "libcujpegxl.so." + SOVERSION},
 )
@@ -69,7 +86,10 @@ pkg_files(
 
 pkg_files(
     name = "pkg_pkgconfig",
-    srcs = [":pkgconfig"],
+    srcs = [
+        ":pkgconfig",
+        ":pkgconfig_static",
+    ],
     prefix = "lib/pkgconfig",
 )
 

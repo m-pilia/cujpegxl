@@ -1,7 +1,8 @@
 cujpegxl is distributed under the BSD 3-Clause License (LICENSE).
 
-The libcujpegxl shared library includes the following third-party component,
-statically linked, under its own license (files in this directory):
+The libcujpegxl shared library and static archive include the following
+third-party component, statically linked, under its own license (files in this
+directory):
 
 - NVIDIA CUDA Runtime (libcudart_static, libcudadevrt): NVIDIA CUDA Toolkit
   End User License Agreement (cudart/LICENSE). This portion remains subject

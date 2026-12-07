@@ -55,7 +55,7 @@ jobs:
       - name: Build CMake install tree
         run: bazelisk build //packaging:install_tree
 
-      - name: CMake consumer (no Bazel, no CUDA toolkit)
+      - name: CMake consumers (no Bazel, no CUDA toolkit)
         run: |
           prefix="$RUNNER_TEMP/cujpegxl-prefix"
           mkdir -p "$prefix"
@@ -64,16 +64,33 @@ jobs:
             -S examples/cmake_consumer -B "$RUNNER_TEMP/cmake-build"
           cmake --build "$RUNNER_TEMP/cmake-build"
           "$RUNNER_TEMP/cmake-build/consumer"
+          "$RUNNER_TEMP/cmake-build/consumer_static"
+          readelf -d "$RUNNER_TEMP/cmake-build/consumer" | grep -F '[libcujpegxl.so.1]'
+          if readelf -d "$RUNNER_TEMP/cmake-build/consumer_static" | grep -F libcujpegxl; then exit 1; fi
+
+      - name: Install pkg-config
+        run: sudo apt-get install -y pkgconf
+
+      - name: pkg-config consumers (no Bazel, no CUDA toolkit)
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/cujpegxl-prefix/lib/pkgconfig
+        run: |
+          make -C examples/pkgconfig_consumer PKG=cujpegxl OUT="$RUNNER_TEMP/pkgconfig-consumer"
+          make -C examples/pkgconfig_consumer PKG=cujpegxl-static OUT="$RUNNER_TEMP/pkgconfig-consumer-static"
+          LD_LIBRARY_PATH="$RUNNER_TEMP/cujpegxl-prefix/lib" "$RUNNER_TEMP/pkgconfig-consumer"
+          "$RUNNER_TEMP/pkgconfig-consumer-static"
+          readelf -d "$RUNNER_TEMP/pkgconfig-consumer" | grep -F '[libcujpegxl.so.1]'
+          if readelf -d "$RUNNER_TEMP/pkgconfig-consumer-static" | grep -F libcujpegxl; then exit 1; fi
 
       - name: Bazel bazel_dep consumer
         working-directory: examples/bazel_consumer
         run: bazelisk run //:consumer
 
-      - name: Build Jetson JetPack 6.2 encode_bench
-        run: bazelisk build --config=jetson_jp62 //tools/benchmark:encode_bench
+      - name: Build Jetson JetPack 6.2 encode_bench and static consumer
+        run: bazelisk build --config=jetson_jp62 //tools/benchmark:encode_bench //src:cujpegxl_c_static_consumer_test
 
-      - name: Build Jetson JetPack 7.2 encode_bench
-        run: bazelisk build --config=jetson_jp72 //tools/benchmark:encode_bench
+      - name: Build Jetson JetPack 7.2 encode_bench and static consumer
+        run: bazelisk build --config=jetson_jp72 //tools/benchmark:encode_bench //src:cujpegxl_c_static_consumer_test
 
       - name: Build the release install trees
         run: |
@@ -84,7 +101,7 @@ jobs:
             shift
             bazelisk build "$@" //packaging:release_install_tree
             cp "$(bazelisk cquery "$@" --output=files //packaging:release_install_tree)" \
-              "$RUNNER_TEMP/release/cujpegxl-$version-$name.tar.gz"
+              "$RUNNER_TEMP/release/cujpegxl-sdk-$version-$name.tar.gz"
           }
           build_release_install_tree manylinux_2_28_x86_64
           build_release_install_tree jetson_jp62_aarch64 --config=jetson_jp62

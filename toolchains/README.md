@@ -97,7 +97,8 @@ it requires a GPU and should execute on the platform it was built for.
 
 Both Jetson configs select their platform, CUDA release and redistribution, and
 `sm_87` for project kernels.
-The install tree retains its relocatable layout and static cudart linkage.
+The install tree retains its relocatable layout and static cudart linkage in
+both the shared library and the static archive.
 The Jetson benchmark links cudart, nvJPEG, and its culibos support library
 statically and uses the NVTX 3 headers for profiling. It can be copied as a single
 executable without Bazel runfiles or CUDA/NVTX shared libraries. The device must

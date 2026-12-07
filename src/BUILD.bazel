@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import", "cc_library", "cc_test")
 load("@rules_cuda//cuda:defs.bzl", "cuda_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -561,6 +561,38 @@ cc_test(
     srcs = ["cujpegxl_c_consumer_test.c"],
     dynamic_deps = ["//:cujpegxl"],
     deps = ["//:cujpegxl_headers"],
+)
+
+cc_import(
+    name = "cujpegxl_static_import",
+    testonly = True,
+    static_library = "//:cujpegxl_static",
+)
+
+config_setting(
+    name = "asan",
+    values = {"features": "asan"},
+)
+
+# Links only the system libraries the static archive's consumers must provide.
+# ASan emits common symbols, which the archive's prelinking cannot allocate and
+# its symbol hiding then invalidates.
+cc_test(
+    name = "cujpegxl_c_static_consumer_test",
+    srcs = ["cujpegxl_c_consumer_test.c"],
+    linkopts = [
+        "-ldl",
+        "-lpthread",
+        "-lrt",
+    ],
+    target_compatible_with = select({
+        ":asan": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":cujpegxl_static_import",
+        "//:cujpegxl_headers",
+    ],
 )
 
 cc_test(

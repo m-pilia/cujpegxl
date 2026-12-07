@@ -6,12 +6,26 @@
 get_filename_component(_cujpegxl_cmake_dir "${CMAKE_CURRENT_LIST_FILE}" PATH)
 get_filename_component(_cujpegxl_prefix "${_cujpegxl_cmake_dir}/../../.." ABSOLUTE)
 
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
 if(NOT TARGET cujpegxl::cujpegxl)
     add_library(cujpegxl::cujpegxl SHARED IMPORTED)
     set_target_properties(cujpegxl::cujpegxl PROPERTIES
         IMPORTED_LOCATION "${_cujpegxl_prefix}/lib/libcujpegxl.so.@SOVERSION@"
         IMPORTED_SONAME "libcujpegxl.so.@SOVERSION@"
         INTERFACE_INCLUDE_DIRECTORIES "${_cujpegxl_prefix}/include"
+    )
+endif()
+
+# The archive bundles the CUDA runtime but not the C++ runtime. libstdc++ is
+# named explicitly so that C-only projects can link it.
+if(NOT TARGET cujpegxl::cujpegxl_static)
+    add_library(cujpegxl::cujpegxl_static STATIC IMPORTED)
+    set_target_properties(cujpegxl::cujpegxl_static PROPERTIES
+        IMPORTED_LOCATION "${_cujpegxl_prefix}/lib/libcujpegxl.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${_cujpegxl_prefix}/include"
+        INTERFACE_LINK_LIBRARIES "stdc++;m;Threads::Threads;${CMAKE_DL_LIBS};rt"
     )
 endif()
 

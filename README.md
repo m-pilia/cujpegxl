@@ -138,7 +138,7 @@ The Python wheels include SASS for the following GPU architectures, and PTX that
 
 ### Build system integration
 
-See examples for integration in Bazel ([examples/bazel_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/bazel_consumer)) and CMake ([examples/cmake_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/cmake_consumer)) projects.
+See examples for integration in Bazel ([examples/bazel_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/bazel_consumer)), CMake ([examples/cmake_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/cmake_consumer)), and pkg-config ([examples/pkgconfig_consumer](https://github.com/m-pilia/cujpegxl/tree/master/examples/pkgconfig_consumer)) projects.
 
 Source builds must set the target CUDA architecture(s) with the `--@rules_cuda//cuda:archs` flag; any build of CUDA code fails without it.
 

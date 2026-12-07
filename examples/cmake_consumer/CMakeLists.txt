@@ -8,3 +8,6 @@ find_package(cujpegxl REQUIRED)
 
 add_executable(consumer main.c)
 target_link_libraries(consumer PRIVATE cujpegxl::cujpegxl)
+
+add_executable(consumer_static main.c)
+target_link_libraries(consumer_static PRIVATE cujpegxl::cujpegxl_static)
