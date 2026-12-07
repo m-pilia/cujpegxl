@@ -50,20 +50,24 @@ bool ac_coeff_orders(const CoeffOrderStats* stats, CoeffOrders* orders, cudaStre
 // (width/8 * height/8) int32 in the planes' channel order, as produced by
 // quantize_residual. `context_histograms` is a device buffer of AC_NUM_CONTEXTS *
 // AC_CONTEXT_ALPHABET uint32 (context * AC_CONTEXT_ALPHABET + symbol; zeroed by
-// the call). `item_sizes` (device, 3 * width/8 * height/8) receives each
-// block/channel item's token count (low 32 bits) and raw bit count (high 32
-// bits) at block * 3 + slot, slot 0..2 being the channels Y, X, B.
-// `token_records` (device, ac_max_tokens(width, height) uint32) receives every
-// item's tokens for ac_pack_tokens, in the covered-block layout of `ac`.
+// the call). The block/channel items of every AC group, in decoder order, form
+// ac_token_chunks(width, height) chunk slots of at most 32 items.
+// `token_records` (device, ac_max_tokens(width, height) uint32) receives the
+// records of every chunk's tokens contiguously, in decoder order, from the
+// chunk's first record, which `chunk_records` (device, ac_token_chunks uint32)
+// receives; `chunk_sizes` (device, ac_token_chunks uint64) receives each
+// chunk's token count (low 32 bits) and raw bit count (high 32 bits).
 // `counters` (device, ac_counter_words(width, height) uint32) holds the claim
 // and ordering counters of phases 1, 3 and 4 (zeroed by the call). `arch` is the
-// tuning of the device's running code (see query_device_support). Deterministic (integer
-// atomics). Returns false on a CUDA error.
+// tuning of the device's running code (see query_device_support). Deterministic
+// (integer atomics) except for where each chunk's records lie. Returns false on
+// a CUDA error.
 bool ac_build_histogram(const std::int16_t* ac, const std::int8_t* acs, const std::int32_t* nz_grid,
                         const std::int32_t* nz_exact, const CoeffOrders* orders, std::size_t width,
                         std::size_t height, std::uint32_t* context_histograms,
-                        std::uint64_t* item_sizes, std::uint32_t* token_records,
-                        std::uint32_t* counters, GpuArch arch, cudaStream_t stream);
+                        std::uint64_t* chunk_sizes, std::uint32_t* chunk_records,
+                        std::uint32_t* token_records, std::uint32_t* counters, GpuArch arch,
+                        cudaStream_t stream);
 
 std::size_t ac_cluster_scratch_bytes();
 
@@ -82,24 +86,25 @@ std::size_t ac_max_raw_words(std::size_t width, std::size_t height);
 
 std::size_t ac_counter_words(std::size_t width, std::size_t height);
 
-// Entries of the ac_token_layout `chunk_base` buffer.
+// Chunk slots of the AC token coder.
 std::size_t ac_token_chunks(std::size_t width, std::size_t height);
 
 std::size_t ac_token_layout_scratch_bytes(std::size_t width, std::size_t height);
 
-// Phase 3: the AC groups' token layout from the phase-1 `item_sizes`. Each AC
+// Phase 3: the AC groups' token layout from the phase-1 `chunk_sizes`. Each AC
 // group (one AcGroup section, raster order) is one token stream: its tokens in
 // decoder order, each an entry cluster << bitstream::TOKEN_CLUSTER_SHIFT |
 // symbol, and their raw bits packed LSB-first from a 64-bit word boundary.
 // `layout` (device, 3 * num_groups + 2 uint32, num_groups = ac_num_groups)
 // receives token_offset[num_groups + 1] (each group's first token, then the
 // total), raw_offset[num_groups + 1] (each group's first raw word, then the
-// total) and raw_bits[num_groups]. `chunk_base` (device, ac_token_chunks)
-// receives the per-chunk offsets ac_pack_tokens reads, and the groups' words of
-// `raw` (device, ac_max_raw_words uint64) are zeroed for ac_pack_tokens.
-// `scratch` (device) holds ac_token_layout_scratch_bytes(width, height) bytes,
-// and `counters` are those zeroed by ac_build_histogram. Deterministic.
-bool ac_token_layout(const std::uint64_t* item_sizes, std::size_t width, std::size_t height,
+// total) and raw_bits[num_groups]. `chunk_base` (device, ac_token_chunks uint64)
+// receives each chunk's token and raw bit offsets within its group, packed like
+// `chunk_sizes`, and the groups' words of `raw` (device, ac_max_raw_words
+// uint64) are zeroed for ac_pack_tokens. `scratch` (device) holds
+// ac_token_layout_scratch_bytes(width, height) bytes, and `counters` are those
+// zeroed by ac_build_histogram. Deterministic.
+bool ac_token_layout(const std::uint64_t* chunk_sizes, std::size_t width, std::size_t height,
                      std::uint8_t* scratch, std::uint32_t* counters, std::uint64_t* chunk_base,
                      std::uint32_t* layout, std::uint64_t* raw, cudaStream_t stream);
 
@@ -110,10 +115,10 @@ bool ac_token_layout(const std::uint64_t* item_sizes, std::size_t width, std::si
 // by ac_build_histogram, of which the call uses `group_begin`'s pack counter, so
 // the calls after one ac_build_histogram take distinct group ranges. The other
 // inputs are those of phases 1 and 3. Deterministic.
-bool ac_pack_tokens(const std::int8_t* acs, const std::uint32_t* token_records, std::size_t width,
-                    std::size_t height, const std::uint8_t* context_map,
-                    const std::uint64_t* item_sizes, const std::uint64_t* chunk_base,
-                    const std::uint32_t* layout, std::size_t group_begin, std::size_t group_end,
+bool ac_pack_tokens(const std::uint32_t* token_records, const std::uint64_t* chunk_sizes,
+                    const std::uint32_t* chunk_records, const std::uint64_t* chunk_base,
+                    const std::uint32_t* layout, std::size_t width, std::size_t height,
+                    const std::uint8_t* context_map, std::size_t group_begin, std::size_t group_end,
                     std::uint16_t* entries, std::uint64_t* raw, std::uint32_t* counters,
                     cudaStream_t stream);
 

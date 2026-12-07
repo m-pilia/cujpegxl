@@ -108,20 +108,18 @@ __device__ std::int32_t raw_strategy_dev(int side) {
 }
 
 struct GroupExtent {
-    std::size_t bx0;
-    std::size_t by0;
-    std::size_t gbw;
-    std::size_t gbh;
+    std::uint32_t bx0;
+    std::uint32_t by0;
+    std::uint32_t gbw;
+    std::uint32_t gbh;
 };
 
-__device__ GroupExtent group_extent(std::size_t g, std::size_t bw, std::size_t bh, std::size_t xg) {
-    const std::size_t gx{g % xg};
-    const std::size_t gy{g / xg};
-    GroupExtent e{};
-    e.bx0 = gx * AC_GROUP_BLOCKS;
-    e.by0 = gy * AC_GROUP_BLOCKS;
-    e.gbw = min(AC_GROUP_BLOCKS, bw - e.bx0);
-    e.gbh = min(AC_GROUP_BLOCKS, bh - e.by0);
+__device__ GroupExtent group_extent(std::uint32_t g, std::uint32_t bw, std::uint32_t bh) {
+    constexpr auto blocks{static_cast<std::uint32_t>(AC_GROUP_BLOCKS)};
+    const std::uint32_t xg{(bw + blocks - 1) / blocks};
+    GroupExtent e{.bx0 = g % xg * blocks, .by0 = g / xg * blocks};
+    e.gbw = min(blocks, bw - e.bx0);
+    e.gbh = min(blocks, bh - e.by0);
     return e;
 }
 
@@ -1045,8 +1043,6 @@ struct CoeffItem {
     std::uint32_t contexts;  // ac_zero_density_offset of the block context
     std::uint32_t nzeros;
     std::uint32_t log2_covered;  // 0, 2 or 4 for sides 8, 16 and 32
-
-    __device__ std::uint32_t side() const { return 8u << (log2_covered / 2); }
 };
 
 __device__ CoeffItem broadcast(const CoeffItem& item, int src) {
@@ -1130,17 +1126,6 @@ __device__ std::uint32_t token_record(std::uint32_t context, std::uint32_t symbo
     return (context << RECORD_CONTEXT_SHIFT) | (symbol << RECORD_SYMBOL_SHIFT) | bits;
 }
 
-// The slot of an item's token t in its channel's record plane, relative to the
-// item's block. The coefficient tokens take the slots from 0 in scan order, so
-// that each 32-token step of warp_for_each_coeff_token fills one aligned run of
-// 32 slots of one covered block; the non-zero-count token (t = 0) takes the last
-// slot, which no coefficient token reaches (a first-block covers at least one
-// coefficient).
-__device__ std::uint32_t record_slot(int side, std::uint32_t bw, std::uint32_t t) {
-    return covered_slot_offset(side, bw,
-                               t == 0 ? static_cast<std::uint32_t>(side * side) - 1 : t - 1);
-}
-
 // The nbits of hybrid_encode for its `token`.
 __device__ std::uint32_t symbol_raw_bits(std::uint32_t symbol) {
     const std::uint32_t split{1u << SPLIT_EXPONENT};
@@ -1163,19 +1148,55 @@ __device__ unsigned long long pack_sizes(std::uint32_t tokens, std::uint32_t raw
     return (static_cast<unsigned long long>(raw) << 32) | tokens;
 }
 
-// Each warp takes 32 consecutive block/channel items: every lane counts its own
-// item's non-zero-count token, then the warp tokenizes the coefficients of the
-// items with non-zeros cooperatively, one item at a time. The warps of one wave
-// of resident thread blocks claim the 32-item chunks from a counter, so that the
-// warps of a thread block end close together.
+// An AC group's items in decoder order (its blocks in group raster order, each
+// with its channels Y, X, B) are split into AC_GROUP_CHUNKS chunk slots of 32
+// positions of the group's AC_GROUP_BLOCKS-wide block grid, those outside a
+// partial group empty, so that a position splits into row and column by shifts.
+constexpr std::size_t AC_GROUP_ITEMS = AC_GROUP_BLOCKS * AC_GROUP_BLOCKS * 3;
+static_assert(AC_GROUP_ITEMS % 32 == 0);
+constexpr auto AC_GROUP_CHUNKS{static_cast<std::uint32_t>(AC_GROUP_ITEMS / 32)};
+
+// Word offsets in the ac_counter_words buffer: the histogram's chunk and record
+// counters, the layout's group ticket, the layout's per-group look-back states,
+// then the pack's chunk counter per first group of an ac_pack_tokens call.
+constexpr std::size_t CHUNK_COUNTER = 0;
+constexpr std::size_t RECORD_COUNTER = 1;
+constexpr std::size_t LAYOUT_TICKET = 2;
+constexpr std::size_t LAYOUT_STATES = 3;
+
+constexpr std::size_t pack_counter(std::size_t num_groups, std::size_t group_begin) {
+    return LAYOUT_STATES + num_groups + group_begin;
+}
+
+// The most tokens an item can have: its count token, then its coefficient tokens
+// up to its last non-zero. At most 64 per covered block, so the records reserved
+// for a frame stay within ac_max_tokens.
+__device__ std::uint32_t item_capacity(int side, std::int32_t nzeros) {
+    if (side == ACS_COVERED) {
+        return 0;
+    }
+    if (nzeros == 0) {
+        return 1;
+    }
+    const auto s{static_cast<std::uint32_t>(side)};
+    return s * s - (s / 8) * (s / 8) + 1;
+}
+
+// Each warp takes 32-item chunks: every lane counts its own item's non-zero-count
+// token, then the warp tokenizes the coefficients of the items with non-zeros
+// cooperatively, one item at a time. The warps of one wave of resident thread
+// blocks claim the chunks from a counter, so that the warps of a thread block end
+// close together.
 // The context histograms are too large for shared memory, and the global atomics
 // that count the tokens bound the kernel through L2 traffic. Most tokens have a
 // small symbol, so each thread block counts the first `private_symbols` symbols
 // of every context in shared memory and adds those counts to the global
-// histograms at the end. The kernel also records every item's size (pack_sizes of
-// its tokens and raw bits) at its index block * 3 + slot, and the token_record of
-// each of its tokens at its record_slot, so that the pack kernel does not
-// tokenize again.
+// histograms at the end.
+// A chunk's final position is known only once the chunks before it are
+// tokenized, so each chunk reserves the item_capacity of its items from a second
+// counter and writes the token_record of each of its tokens there, contiguously
+// in decoder order, with its first record and its size (pack_sizes of its tokens
+// and raw bits): the pack kernel streams them without tokenizing again.
 struct HistogramLaunch {
     unsigned int threads;
     std::uint32_t private_symbols;
@@ -1191,10 +1212,10 @@ constexpr std::size_t histogram_shared_bytes(const HistogramLaunch& launch) {
 
 __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
     histogram_kernel(const std::int16_t* ac, const std::int8_t* acs, const std::int32_t* nz_grid,
-                     const std::int32_t* nz_exact, const std::uint16_t* orders, std::size_t bw,
-                     std::size_t bh, std::size_t nblocks, std::uint32_t* context_histograms,
-                     unsigned long long* item_sizes, std::uint32_t* token_records,
-                     unsigned int* chunk_counter) {
+                     const std::int32_t* nz_exact, const std::uint16_t* orders, std::uint32_t bw,
+                     std::uint32_t bh, std::uint32_t num_chunks, std::uint32_t* context_histograms,
+                     unsigned long long* chunk_sizes, std::uint32_t* chunk_records,
+                     std::uint32_t* token_records, unsigned int* counters) {
     constexpr std::uint32_t PRIVATE_SYMBOLS{HISTOGRAM_LAUNCH[COMPILED_ARCH].private_symbols};
     constexpr std::uint32_t PRIVATE_BINS{AC_NUM_CONTEXTS * PRIVATE_SYMBOLS};
     extern __shared__ std::uint32_t private_bins[];
@@ -1202,11 +1223,10 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
     for (std::uint32_t i{threadIdx.x}; i < PRIVATE_BINS; i += blockDim.x) {
         private_bins[i] = 0;
     }
-    const auto bw32{static_cast<std::uint32_t>(bw)};
     for (std::uint32_t i{threadIdx.x}; i < COEFF_ORDER_ENTRIES; i += blockDim.x) {
         const int side{i < coeff_order_offset(16, 0) ? 8
                                                      : (i < coeff_order_offset(32, 0) ? 16 : 32)};
-        tables.order_slot[i] = covered_slot_offset(side, bw32, orders[i]);
+        tables.order_slot[i] = covered_slot_offset(side, bw, orders[i]);
     }
     for (std::uint32_t i{threadIdx.x}; i < std::size(tables.freq_context); i += blockDim.x) {
         tables.num_nonzero_context[i] = AC_COEFF_NUM_NONZERO_CONTEXT[i];
@@ -1214,9 +1234,9 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
     }
     __syncthreads();
     const unsigned int lane{threadIdx.x % 32};
-    // Item indices, block indices and slot offsets within 32 bits, like the
+    // Block indices, slot offsets and record indices within 32 bits, like the
     // layout's token offsets.
-    const auto total{static_cast<std::uint32_t>(3 * bw * bh)};
+    const std::uint32_t nblocks{bw * bh};
     const auto count = [&](bool active, std::uint32_t symbol, std::uint32_t context) {
         if (active) {
             if (symbol < PRIVATE_SYMBOLS) {
@@ -1226,49 +1246,61 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             }
         }
     };
-    const auto nblocks32{static_cast<std::uint32_t>(nblocks)};
-    const auto claim_chunk = [&]() -> std::uint32_t {
-        unsigned int claimed{0};
-        if (lane == 0) {
-            claimed = atomicAdd(chunk_counter, 1u);
-        }
-        return __shfl_sync(~0u, claimed, 0) * 32;
-    };
     // A lane's item inputs, loaded unconditionally so that no load waits for the
     // side; nzeros and neighbors are not used for covered items.
     struct ItemInputs {
         int side;
+        int c;
+        std::uint32_t block;
         std::int32_t nzeros;
         NzNeighbors neighbors;
     };
-    const auto load_item_inputs = [&](std::uint32_t idx) {
-        ItemInputs in{.side = ACS_COVERED, .nzeros = 0, .neighbors = {-1, -1}};
-        if (idx < total) {
-            const std::uint32_t block{idx / 3};
-            const int c{CHANNEL_ORDER[idx % 3]};
-            in.side = acs == nullptr ? 8 : acs[block];
-            in.nzeros = nz_exact[static_cast<std::uint32_t>(c) * nblocks32 + block];
-            in.neighbors =
-                load_nz_neighbors(nz_grid, c, nblocks32, bw32, block % bw32, block / bw32);
+    const auto load_item_inputs = [&](std::uint32_t q) {
+        ItemInputs in{.side = ACS_COVERED, .c = 0, .block = 0, .nzeros = 0, .neighbors = {-1, -1}};
+        if (q < num_chunks) {
+            constexpr auto blocks{static_cast<std::uint32_t>(AC_GROUP_BLOCKS)};
+            const GroupExtent e{group_extent(q / AC_GROUP_CHUNKS, bw, bh)};
+            const std::uint32_t i{q % AC_GROUP_CHUNKS * 32 + lane};
+            const std::uint32_t col{i / 3 % blocks};
+            const std::uint32_t row{i / 3 / blocks};
+            if (col < e.gbw && row < e.gbh) {
+                const std::uint32_t bx{e.bx0 + col};
+                const std::uint32_t by{e.by0 + row};
+                in.c = CHANNEL_ORDER[i % 3];
+                in.block = by * bw + bx;
+                in.side = acs == nullptr ? 8 : acs[in.block];
+                in.nzeros = nz_exact[static_cast<std::uint32_t>(in.c) * nblocks + in.block];
+                in.neighbors = load_nz_neighbors(nz_grid, in.c, nblocks, bw, bx, by);
+            }
         }
         return in;
     };
-    // The next chunk is claimed and its inputs are loaded before the current
+    // Lane 0 claims the next chunk and reserves the current chunk's records, and
+    // the results are broadcast only after the count tokens, so that the atomics'
+    // latency overlaps them. The next chunk's inputs are loaded before the current
     // chunk's items are walked, so that their latency overlaps the walk.
-    std::uint32_t base{claim_chunk()};
-    ItemInputs inputs{load_item_inputs(base + lane)};
-    while (base < total) {
-        const std::uint32_t next_base{claim_chunk()};
-        const std::uint32_t idx{base + lane};
+    unsigned int claimed{0};
+    if (lane == 0) {
+        claimed = atomicAdd(&counters[CHUNK_COUNTER], 1u);
+    }
+    std::uint32_t q{__shfl_sync(~0u, claimed, 0)};
+    ItemInputs inputs{load_item_inputs(q)};
+    while (q < num_chunks) {
         const int side{inputs.side};
-        const int c{CHANNEL_ORDER[idx % 3]};
-        CoeffItem item{.slot = (static_cast<std::uint32_t>(c) * nblocks32 + idx / 3) *
+        const std::uint32_t capacity{warp_sum(item_capacity(side, inputs.nzeros))};
+        unsigned int reserved{0};
+        if (lane == 0) {
+            claimed = atomicAdd(&counters[CHUNK_COUNTER], 1u);
+            reserved = atomicAdd(&counters[RECORD_COUNTER], capacity);
+        }
+        CoeffItem item{.slot = (static_cast<std::uint32_t>(inputs.c) * nblocks + inputs.block) *
                                static_cast<std::uint32_t>(COEFFS_PER_BLOCK)};
         std::uint32_t tokens{0};
-        std::uint32_t raw_bits{0};
+        std::uint32_t count_raw_bits{0};
+        std::uint32_t count_record{0};
         if (side != ACS_COVERED) {
-            const int block_ctx{ac_block_context(c, ac_strategy_order(side))};
-            item.order = static_cast<std::uint32_t>(coeff_order_offset(side, c));
+            const int block_ctx{ac_block_context(inputs.c, ac_strategy_order(side))};
+            item.order = static_cast<std::uint32_t>(coeff_order_offset(side, inputs.c));
             item.contexts = ac_zero_density_offset(block_ctx);
             item.nzeros = static_cast<std::uint32_t>(inputs.nzeros);
             item.log2_covered = side == 16 ? 2u : (side == 32 ? 4u : 0u);
@@ -1276,20 +1308,27 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             ac_count_token(block_ctx, ac_predicted_nzeros_dev(inputs.neighbors), item.nzeros,
                            symbol, nbits, bits, context);
             count(true, symbol, context);
-            token_records[item.slot + record_slot(side, bw32, 0)] =
-                token_record(context, symbol, bits);
+            count_record = token_record(context, symbol, bits);
             tokens = 1;
-            raw_bits = nbits;
+            count_raw_bits = nbits;
         }
-        const ItemInputs next_inputs{load_item_inputs(next_base + lane)};
+        const std::uint32_t next_q{__shfl_sync(~0u, claimed, 0)};
+        const std::uint32_t first_record{__shfl_sync(~0u, reserved, 0)};
+        const ItemInputs next_inputs{load_item_inputs(next_q)};
+        const unsigned int counted{__ballot_sync(~0u, side != ACS_COVERED)};
         unsigned int pending{__ballot_sync(~0u, side != ACS_COVERED && item.nzeros != 0)};
+        // The coefficient tokens of the items walked so far, and their raw bits.
+        std::uint32_t walked{0};
+        std::uint32_t raw_bits{0};
         while (pending != 0) {
             const int src{__ffs(pending) - 1};
             pending &= pending - 1;
             const CoeffItem src_item{broadcast(item, src)};
-            // The record slot of the coefficient tokens j0..j0 + 31.
-            std::uint32_t j0{0};
-            std::uint32_t step_slot{src_item.slot};
+            // The item's first coefficient token follows the tokens of the chunk's
+            // earlier items and its own count token.
+            std::uint32_t step_record{
+                first_record + walked +
+                static_cast<std::uint32_t>(__popc(counted & ((1u << src) - 1u))) + 1};
             std::uint32_t item_tokens{0};
             std::uint32_t item_raw_bits{0};
             warp_for_each_coeff_token(
@@ -1298,14 +1337,9 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
                     std::uint32_t context) {
                     count(active, symbol, context);
                     if (active) {
-                        token_records[step_slot + lane] = token_record(context, symbol, bits);
+                        token_records[step_record + lane] = token_record(context, symbol, bits);
                     }
-                    j0 += 32;
-                    if (j0 % COEFFS_PER_BLOCK == 0) {
-                        step_slot = src_item.slot + covered_slot_offset(src_item.side(), bw32, j0);
-                    } else {
-                        step_slot += 32;
-                    }
+                    step_record += 32;
                     item_tokens += static_cast<std::uint32_t>(__popc(__ballot_sync(~0u, active)));
                     item_raw_bits += active ? nbits : 0u;
                 });
@@ -1315,13 +1349,22 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
             }
             if (lane == static_cast<unsigned int>(src)) {
                 tokens += item_tokens;
-                raw_bits += item_raw_bits;
             }
+            walked += item_tokens;
+            raw_bits += item_raw_bits;
         }
-        if (idx < total) {
-            item_sizes[idx] = pack_sizes(tokens, raw_bits);
+        const std::uint32_t tokens_end{warp_inclusive_sum(tokens, lane)};
+        if (side != ACS_COVERED) {
+            token_records[first_record + tokens_end - tokens] = count_record;
         }
-        base = next_base;
+        if (__any_sync(~0u, count_raw_bits != 0)) {
+            raw_bits += warp_sum(count_raw_bits);
+        }
+        if (lane == 31) {
+            chunk_sizes[q] = pack_sizes(tokens_end, raw_bits);
+            chunk_records[q] = first_record;
+        }
+        q = next_q;
         inputs = next_inputs;
     }
     __syncthreads();
@@ -1334,29 +1377,12 @@ __global__ void __launch_bounds__(HISTOGRAM_LAUNCH[COMPILED_ARCH].threads)
     }
 }
 
-// An AC group's items are split into 32-item chunks (AC_GROUP_CHUNKS chunk
-// slots per group; slots past a partial group's items are empty). The chunk
-// sizes, scanned within each group and then over the groups, place every
-// chunk's tokens and raw bits; the pack kernel scans the item sizes of its chunk
-// to place every item.
+// The chunk sizes, scanned within each group and then over the groups, place
+// every chunk's tokens and raw bits.
 constexpr unsigned int AC_CHUNK_THREADS = 128;
-constexpr std::size_t AC_GROUP_ITEMS = AC_GROUP_BLOCKS * AC_GROUP_BLOCKS * 3;
-constexpr int AC_GROUP_CHUNKS = static_cast<int>(AC_GROUP_ITEMS / 32);
-constexpr unsigned int AC_LAYOUT_THREADS = 256;
-static_assert(AC_GROUP_CHUNKS % 32 == 0 && AC_LAYOUT_THREADS % 32 == 0 &&
-              AC_GROUP_CHUNKS <= AC_LAYOUT_THREADS);
+constexpr unsigned int AC_LAYOUT_THREADS = 128;
+static_assert(AC_LAYOUT_THREADS % 32 == 0 && AC_GROUP_CHUNKS <= AC_LAYOUT_THREADS);
 constexpr unsigned int AC_PACK_MIN_BLOCKS = 10;
-
-// Word offsets in the ac_counter_words buffer: the histogram's chunk counter,
-// the layout's group ticket, the layout's per-group look-back states, then the
-// pack's chunk counter per first group of an ac_pack_tokens call.
-constexpr std::size_t HISTOGRAM_COUNTER = 0;
-constexpr std::size_t LAYOUT_TICKET = 1;
-constexpr std::size_t LAYOUT_STATES = 2;
-
-constexpr std::size_t pack_counter(std::size_t num_groups, std::size_t group_begin) {
-    return LAYOUT_STATES + num_groups + group_begin;
-}
 
 // A group's look-back state: unset (zeroed counters), then its own size
 // (aggregate) published, then its prefix over groups 0..g (inclusive).
@@ -1377,12 +1403,10 @@ __device__ void publish_prefix(std::uint32_t* state, unsigned long long* value,
 // inclusive prefix. The block then zeroes its group's raw words, which the pack
 // kernel ORs into.
 __global__ void __launch_bounds__(AC_LAYOUT_THREADS)
-    ac_token_layout_kernel(const unsigned long long* item_sizes, std::uint32_t bw, std::uint32_t bh,
-                           std::uint32_t xg, std::uint32_t num_groups,
+    ac_token_layout_kernel(const unsigned long long* chunk_sizes, std::uint32_t num_groups,
                            unsigned long long* aggregates, unsigned long long* inclusives,
                            std::uint32_t* counters, unsigned long long* chunk_base,
                            std::uint32_t* layout, unsigned long long* raw) {
-    __shared__ unsigned long long chunk_sizes[AC_GROUP_CHUNKS];
     __shared__ std::uint32_t ticket;
     __shared__ unsigned long long group_offset;
     const unsigned int lane{threadIdx.x % 32};
@@ -1392,28 +1416,13 @@ __global__ void __launch_bounds__(AC_LAYOUT_THREADS)
     }
     __syncthreads();
     const std::uint32_t g{ticket};
-    const std::uint32_t bx0{g % xg * static_cast<std::uint32_t>(AC_GROUP_BLOCKS)};
-    const std::uint32_t by0{g / xg * static_cast<std::uint32_t>(AC_GROUP_BLOCKS)};
-    const std::uint32_t gbw{min(static_cast<std::uint32_t>(AC_GROUP_BLOCKS), bw - bx0)};
-    const std::uint32_t gbh{min(static_cast<std::uint32_t>(AC_GROUP_BLOCKS), bh - by0)};
-    for (std::uint32_t q{warp}; q < AC_GROUP_CHUNKS; q += AC_LAYOUT_THREADS / 32) {
-        const std::uint32_t i{q * 32 + lane};
-        unsigned long long size{0};
-        if (i < gbw * gbh * 3) {
-            const std::uint32_t bidx{i / 3};
-            size = item_sizes[((by0 + bidx / gbw) * bw + bx0 + bidx % gbw) * 3 + i % 3];
-        }
-        size = warp_sum(size);
-        if (lane == 0) {
-            chunk_sizes[q] = size;
-        }
-    }
-    __syncthreads();
+    const bool has_chunk{threadIdx.x < AC_GROUP_CHUNKS};
+    const std::uint32_t q{g * AC_GROUP_CHUNKS + threadIdx.x};
     unsigned long long group_size{0};
-    const unsigned long long base{block_scan_exclusive(
-        threadIdx.x < AC_GROUP_CHUNKS ? chunk_sizes[threadIdx.x] : 0ull, group_size)};
-    if (threadIdx.x < AC_GROUP_CHUNKS) {
-        chunk_base[g * AC_GROUP_CHUNKS + threadIdx.x] = base;
+    const unsigned long long base{
+        block_scan_exclusive(has_chunk ? chunk_sizes[q] : 0ull, group_size)};
+    if (has_chunk) {
+        chunk_base[q] = base;
     }
     const auto group_raw_bits{static_cast<std::uint32_t>(group_size >> 32)};
     if (warp == 0) {
@@ -1495,67 +1504,35 @@ __device__ std::uint16_t token_entry(const std::uint8_t* context_map, std::uint3
                                       symbol);
 }
 
-// Writes the tokens of a chunk at their layout positions, from their records.
-// The chunk's items are consecutive in the layout, so the chunk's token f goes
-// to the chunk's first position + f, and its raw bits follow those of tokens
-// 0..f-1: each step takes the next 32 tokens of the chunk, across item
-// boundaries, and each lane finds its token's item by a binary search over the
-// items' inclusive token counts. The next step's records are loaded before the
-// current step is written, so their latency overlaps the writes.
-__device__ void ac_pack_chunk(std::size_t q, const std::int8_t* acs,
-                              const std::uint32_t* token_records, std::size_t bw, std::size_t bh,
-                              std::size_t nblocks, std::size_t xg, const std::uint8_t* context_map,
-                              const unsigned long long* item_sizes,
+// Writes the tokens of chunk q at their layout positions from its records, 32
+// tokens per step; each token's raw bits follow those of the tokens before it.
+// The next step's records are loaded before the current step is written, so
+// their latency overlaps the writes.
+__device__ void ac_pack_chunk(std::uint32_t q, const std::uint32_t* token_records,
+                              const unsigned long long* chunk_sizes,
+                              const std::uint32_t* chunk_records,
                               const unsigned long long* chunk_base, const std::uint32_t* layout,
-                              std::size_t num_groups, std::uint16_t* entries,
-                              unsigned long long* raw) {
-    const std::size_t g{q / AC_GROUP_CHUNKS};
-    const GroupExtent e{group_extent(g, bw, bh, xg)};
+                              std::uint32_t num_groups, const std::uint8_t* context_map,
+                              std::uint16_t* entries, unsigned long long* raw) {
+    const std::uint32_t g{q / AC_GROUP_CHUNKS};
     const unsigned int lane{threadIdx.x % 32};
-    const std::size_t i{(q % AC_GROUP_CHUNKS) * 32 + lane};
-    std::uint32_t tokens{0};
-    int side{8};
-    // The item's first record, within 32 bits like the layout's token offsets.
-    std::uint32_t records{0};
-    if (i < e.gbw * e.gbh * 3) {
-        const std::size_t bidx{i / 3};
-        const std::size_t block{(e.by0 + bidx / e.gbw) * bw + e.bx0 + bidx % e.gbw};
-        tokens = static_cast<std::uint32_t>(item_sizes[block * 3 + i % 3]);
-        side = acs == nullptr ? 8 : acs[block];
-        records = static_cast<std::uint32_t>(
-            (static_cast<std::size_t>(CHANNEL_ORDER[i % 3]) * nblocks + block) * COEFFS_PER_BLOCK);
-    }
-    const std::uint32_t token_end{warp_inclusive_sum(tokens, lane)};
-    const std::uint32_t token_begin{token_end - tokens};
-    const std::uint32_t chunk_tokens{__shfl_sync(~0u, token_end, 31)};
+    const auto tokens{static_cast<std::uint32_t>(chunk_sizes[q])};
+    const std::uint32_t* const records{token_records + chunk_records[q]};
     const unsigned long long base{chunk_base[q]};
     const std::uint32_t first_token{layout[g] + static_cast<std::uint32_t>(base)};
     unsigned long long next_raw{static_cast<unsigned long long>(layout[num_groups + 1 + g]) * 64 +
                                 (base >> 32)};
-    // The record of the chunk's token f, 0 past the chunk's tokens.
     const auto load = [&](std::uint32_t f) -> std::uint32_t {
-        unsigned int item{0};
-        for (unsigned int step{16}; step > 0; step >>= 1) {
-            if (__shfl_sync(~0u, token_end, item + step - 1) <= f) {
-                item += step;
-            }
-        }
-        const std::uint32_t t{f - __shfl_sync(~0u, token_begin, item)};
-        const int item_side{__shfl_sync(~0u, side, item)};
-        const std::uint32_t item_records{__shfl_sync(~0u, records, item)};
-        return f < chunk_tokens
-                   ? token_records[item_records +
-                                   record_slot(item_side, static_cast<std::uint32_t>(bw), t)]
-                   : 0u;
+        return f < tokens ? records[f] : 0u;
     };
     std::uint32_t record{load(lane)};
-    for (std::uint32_t f0{0}; f0 < chunk_tokens; f0 += 32) {
+    for (std::uint32_t f0{0}; f0 < tokens; f0 += 32) {
         const std::uint32_t f{f0 + lane};
-        const std::uint32_t next_record{f0 + 32 < chunk_tokens ? load(f + 32) : 0u};
+        const std::uint32_t next_record{load(f + 32)};
         const std::uint32_t symbol{(record & ((1u << RECORD_CONTEXT_SHIFT) - 1)) >>
                                    RECORD_SYMBOL_SHIFT};
         const std::uint32_t bits{record & ((1u << RECORD_SYMBOL_SHIFT) - 1)};
-        if (f < chunk_tokens) {
+        if (f < tokens) {
             entries[first_token + f] =
                 token_entry(context_map, record >> RECORD_CONTEXT_SHIFT, symbol);
         }
@@ -1574,13 +1551,12 @@ __device__ void ac_pack_chunk(std::size_t q, const std::int8_t* acs,
 // instead of taking fixed ones. Every chunk's output positions are precomputed,
 // so the claim order does not change the output.
 __global__ void __launch_bounds__(AC_CHUNK_THREADS, AC_PACK_MIN_BLOCKS)
-    ac_pack_kernel(const std::int8_t* acs, const std::uint32_t* token_records, std::size_t bw,
-                   std::size_t bh, std::size_t nblocks, std::size_t xg, std::size_t group_begin,
-                   std::size_t group_end, const std::uint8_t* context_map,
-                   const unsigned long long* item_sizes, const unsigned long long* chunk_base,
-                   const std::uint32_t* layout, std::size_t num_groups, std::uint16_t* entries,
+    ac_pack_kernel(const std::uint32_t* token_records, const unsigned long long* chunk_sizes,
+                   const std::uint32_t* chunk_records, const unsigned long long* chunk_base,
+                   const std::uint32_t* layout, std::uint32_t num_groups, std::uint32_t group_begin,
+                   std::uint32_t group_end, const std::uint8_t* context_map, std::uint16_t* entries,
                    unsigned long long* raw, unsigned int* chunk_counter) {
-    const std::size_t num_chunks{(group_end - group_begin) * AC_GROUP_CHUNKS};
+    const std::uint32_t num_chunks{(group_end - group_begin) * AC_GROUP_CHUNKS};
     for (;;) {
         unsigned int claimed{0};
         if (threadIdx.x % 32 == 0) {
@@ -1590,8 +1566,8 @@ __global__ void __launch_bounds__(AC_CHUNK_THREADS, AC_PACK_MIN_BLOCKS)
         if (claimed >= num_chunks) {
             return;
         }
-        ac_pack_chunk(group_begin * AC_GROUP_CHUNKS + claimed, acs, token_records, bw, bh, nblocks,
-                      xg, context_map, item_sizes, chunk_base, layout, num_groups, entries, raw);
+        ac_pack_chunk(group_begin * AC_GROUP_CHUNKS + claimed, token_records, chunk_sizes,
+                      chunk_records, chunk_base, layout, num_groups, context_map, entries, raw);
     }
 }
 
@@ -2056,13 +2032,11 @@ bool one_wave_blocks(Kernel* kernel, unsigned int threads, std::size_t shared_by
 bool ac_build_histogram(const std::int16_t* ac, const std::int8_t* acs, const std::int32_t* nz_grid,
                         const std::int32_t* nz_exact, const CoeffOrders* orders, std::size_t width,
                         std::size_t height, std::uint32_t* context_histograms,
-                        std::uint64_t* item_sizes, std::uint32_t* token_records,
-                        std::uint32_t* counters, GpuArch arch, cudaStream_t stream) {
+                        std::uint64_t* chunk_sizes, std::uint32_t* chunk_records,
+                        std::uint32_t* token_records, std::uint32_t* counters, GpuArch arch,
+                        cudaStream_t stream) {
     ensure_constants();
     const HistogramLaunch& launch{HISTOGRAM_LAUNCH[arch]};
-    const std::size_t bw{width / 8};
-    const std::size_t bh{height / 8};
-    const std::size_t nblocks{bw * bh};
     if (cudaMemsetAsync(context_histograms, 0,
                         AC_NUM_CONTEXTS * AC_CONTEXT_ALPHABET * sizeof(std::uint32_t),
                         stream) != cudaSuccess ||
@@ -2077,13 +2051,14 @@ bool ac_build_histogram(const std::int16_t* ac, const std::int8_t* acs, const st
         !one_wave_blocks(&histogram_kernel, launch.threads, shared_bytes, wave)) {
         return false;
     }
-    const std::size_t total{3 * nblocks};
-    const unsigned int blocks{
-        static_cast<unsigned int>(std::min(wave, (total + launch.threads - 1) / launch.threads))};
+    const std::size_t num_chunks{ac_token_chunks(width, height)};
+    const unsigned int blocks{static_cast<unsigned int>(
+        std::min(wave, (num_chunks * 32 + launch.threads - 1) / launch.threads))};
     histogram_kernel<<<blocks, launch.threads, shared_bytes, stream>>>(
-        ac, acs, nz_grid, nz_exact, orders->order, bw, bh, nblocks, context_histograms,
-        reinterpret_cast<unsigned long long*>(item_sizes), token_records,
-        counters + HISTOGRAM_COUNTER);
+        ac, acs, nz_grid, nz_exact, orders->order, static_cast<std::uint32_t>(width / 8),
+        static_cast<std::uint32_t>(height / 8), static_cast<std::uint32_t>(num_chunks),
+        context_histograms, reinterpret_cast<unsigned long long*>(chunk_sizes), chunk_records,
+        token_records, counters);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2109,32 +2084,25 @@ std::size_t ac_max_raw_words(std::size_t width, std::size_t height) {
     return ac_max_tokens(width, height) * AC_MAX_TOKEN_RAW_BITS / 64 + ac_num_groups(width, height);
 }
 
-bool ac_token_layout(const std::uint64_t* item_sizes, std::size_t width, std::size_t height,
+bool ac_token_layout(const std::uint64_t* chunk_sizes, std::size_t width, std::size_t height,
                      std::uint8_t* scratch, std::uint32_t* counters, std::uint64_t* chunk_base,
                      std::uint32_t* layout, std::uint64_t* raw, cudaStream_t stream) {
-    const std::size_t bw{width / 8};
-    const std::size_t bh{height / 8};
-    const std::size_t xg{(bw + AC_GROUP_BLOCKS - 1) / AC_GROUP_BLOCKS};
     const std::size_t num_groups{ac_num_groups(width, height)};
     auto* const aggregates{reinterpret_cast<unsigned long long*>(scratch)};
     ac_token_layout_kernel<<<static_cast<unsigned int>(num_groups), AC_LAYOUT_THREADS, 0, stream>>>(
-        reinterpret_cast<const unsigned long long*>(item_sizes), static_cast<std::uint32_t>(bw),
-        static_cast<std::uint32_t>(bh), static_cast<std::uint32_t>(xg),
+        reinterpret_cast<const unsigned long long*>(chunk_sizes),
         static_cast<std::uint32_t>(num_groups), aggregates, aggregates + num_groups, counters,
         reinterpret_cast<unsigned long long*>(chunk_base), layout,
         reinterpret_cast<unsigned long long*>(raw));
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool ac_pack_tokens(const std::int8_t* acs, const std::uint32_t* token_records, std::size_t width,
-                    std::size_t height, const std::uint8_t* context_map,
-                    const std::uint64_t* item_sizes, const std::uint64_t* chunk_base,
-                    const std::uint32_t* layout, std::size_t group_begin, std::size_t group_end,
+bool ac_pack_tokens(const std::uint32_t* token_records, const std::uint64_t* chunk_sizes,
+                    const std::uint32_t* chunk_records, const std::uint64_t* chunk_base,
+                    const std::uint32_t* layout, std::size_t width, std::size_t height,
+                    const std::uint8_t* context_map, std::size_t group_begin, std::size_t group_end,
                     std::uint16_t* entries, std::uint64_t* raw, std::uint32_t* counters,
                     cudaStream_t stream) {
-    const std::size_t bw{width / 8};
-    const std::size_t bh{height / 8};
-    const std::size_t xg{(bw + AC_GROUP_BLOCKS - 1) / AC_GROUP_BLOCKS};
     const std::size_t num_groups{ac_num_groups(width, height)};
     std::size_t wave{0};
     if (!one_wave_blocks(&ac_pack_kernel, AC_CHUNK_THREADS, 0, wave)) {
@@ -2145,9 +2113,10 @@ bool ac_pack_tokens(const std::int8_t* acs, const std::uint32_t* token_records, 
     ac_pack_kernel<<<static_cast<unsigned int>(
                          std::min(wave, (num_chunks + chunks_per_cta - 1) / chunks_per_cta)),
                      AC_CHUNK_THREADS, 0, stream>>>(
-        acs, token_records, bw, bh, bw * bh, xg, group_begin, group_end, context_map,
-        reinterpret_cast<const unsigned long long*>(item_sizes),
-        reinterpret_cast<const unsigned long long*>(chunk_base), layout, num_groups, entries,
+        token_records, reinterpret_cast<const unsigned long long*>(chunk_sizes), chunk_records,
+        reinterpret_cast<const unsigned long long*>(chunk_base), layout,
+        static_cast<std::uint32_t>(num_groups), static_cast<std::uint32_t>(group_begin),
+        static_cast<std::uint32_t>(group_end), context_map, entries,
         reinterpret_cast<unsigned long long*>(raw),
         counters + pack_counter(num_groups, group_begin));
     return cudaGetLastError() == cudaSuccess;
