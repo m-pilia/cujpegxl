@@ -587,7 +587,7 @@
     "@@rules_cuda+//cuda:extensions.bzl%toolchain": {
       "general": {
         "bzlTransitiveDigest": "1wQIUF+kfTcyVLBQ27L1lovc6DB3DNS63yUfIpsvXrw=",
-        "usagesDigest": "aqqVB6XiPkPZ/l7sjOcm5M+I+za2eXsqWvK1INSmp04=",
+        "usagesDigest": "IhSJa8Oot/AvDizHuvzEvnOI8DtI3yyB9wElm5tVMLQ=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
           "REPO_MAPPING:bazel_features+,bazel_features_version bazel_features++version_extension+bazel_features_version",
