@@ -86,8 +86,8 @@ constexpr std::size_t WORKSPACE_FLOATS = RESIDENT_X_B_OFFSET + 2 * PAD_SAMPLES;
 constexpr std::size_t WORKSPACE_BYTES = WORKSPACE_FLOATS * sizeof(float);
 // Resident blocks per SM. sm_61 has 96 KB of shared memory per SM, and 4 blocks
 // leave 64 registers per thread. sm_87 has 164 KB, minus 1 KB reserved per
-// block, and 5 blocks leave 48 registers per thread.
-constexpr PerArch<int> FRONTEND_BLOCKS_PER_SM{.default_entry = 4, .sm87 = 5};
+// block, and 6 blocks fill its 48 warps and leave 40 registers per thread.
+constexpr PerArch<int> FRONTEND_BLOCKS_PER_SM{.default_entry = 4, .sm87 = 6};
 static_assert(FRONTEND_BLOCKS_PER_SM.default_entry * WORKSPACE_BYTES <= 96 * 1024);
 static_assert(FRONTEND_BLOCKS_PER_SM.sm87 * (WORKSPACE_BYTES + 1024) <= 164 * 1024);
 
@@ -257,23 +257,15 @@ __device__ inline int quadrant_side(std::uint32_t layout, int q) {
     return static_cast<int>((layout >> (8 * q)) & 0xffu);
 }
 
-struct alignas(16) Half8 {
-    __half2 h[4];
-};
-
-struct alignas(8) Half4 {
-    __half2 h[2];
-};
-
+// The halves are stored as packed words: an aggregate of __half2 would be
+// assigned member by member, one 32-bit store each.
 __device__ inline void store_half8(__half* dst, const float* v) {
-    *reinterpret_cast<Half8*>(dst) =
-        Half8{{__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3]),
-               __floats2half2_rn(v[4], v[5]), __floats2half2_rn(v[6], v[7])}};
+    *reinterpret_cast<uint4*>(dst) = make_uint4(pack_half2(v[0], v[1]), pack_half2(v[2], v[3]),
+                                                pack_half2(v[4], v[5]), pack_half2(v[6], v[7]));
 }
 
 __device__ inline void store_half4(__half* dst, const float* v) {
-    *reinterpret_cast<Half4*>(dst) =
-        Half4{{__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])}};
+    *reinterpret_cast<uint2*>(dst) = make_uint2(pack_half2(v[0], v[1]), pack_half2(v[2], v[3]));
 }
 
 // With fp16_math, the 32x32 Y candidate and the X and B transforms run on the
@@ -974,9 +966,10 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     const int warp{tid / 32};
 
     // Load the padded tile and compute XYB into shared memory. Lane x of warp w
-    // converts tile column x of padded rows w, w + 8, ..., and thread
-    // t < HALO_COLUMN_SAMPLES halo column t % (2 * HALO) (the left ones first)
-    // of padded row t / (2 * HALO).
+    // converts tile column x of padded rows w, w + 8, ..., and the last
+    // HALO_COLUMN_SAMPLES threads, whose warps convert the fewest rows, the
+    // halo: thread FRONTEND_THREADS - HALO_COLUMN_SAMPLES + t converts halo
+    // column t % (2 * HALO) (the left ones first) of padded row t / (2 * HALO).
     using Coordinate = typename Source::Coordinate;
     const int gx0{static_cast<int>(tbx0) * 8 - HALO};
     const int gy0{static_cast<int>(tby0) * 8 - HALO};
@@ -990,10 +983,10 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
             raw_b[i] = xyb.z;
         }
     };
-    if (tid < HALO_COLUMN_SAMPLES) {
-        const int c{tid % (2 * HALO)};
+    if (const int t{tid - (FRONTEND_THREADS - HALO_COLUMN_SAMPLES)}; t >= 0) {
+        const int c{t % (2 * HALO)};
         const int x{c < HALO ? c : TILE_PX + c};
-        const int y{tid / (2 * HALO)};
+        const int y{t / (2 * HALO)};
         load_sample(y * PAD + x, static_cast<Coordinate>(gx0 + x),
                     static_cast<Coordinate>(gy0 + y));
     }
