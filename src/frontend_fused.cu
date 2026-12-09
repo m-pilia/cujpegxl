@@ -53,14 +53,20 @@ constexpr std::size_t LOAD_AQ_LOCAL_PEAK =
     TILE_FLOATS + PAD_SAMPLES + 2 * CELLS * CELLS + 6 * TB * TB;
 // The selection's horizontal-pass rows of each candidate size N start at sharp
 // Y, which they overlap, with vector v at v * (N + 1): the lanes of a warp
-// reading consecutive vectors hit distinct banks. The quantization products
-// follow (see init_quant_products), then the selection words: the 8x8 and
-// 16x16 costs, the 32x32 partial distortions and rates, and the region layout.
+// reading consecutive vectors hit distinct banks. With DCT_MMA, the candidates'
+// coefficients are staged after sharp Y instead (see stage_index). The
+// quantization products follow (see init_quant_products), then the selection
+// words: the 8x8 and 16x16 costs, the 32x32 partial distortions and rates, and
+// the region layout.
 constexpr int SELECT_ROWS16_OFFSET = 32 * (32 + 1);
 constexpr int SELECT_ROWS8_OFFSET = SELECT_ROWS16_OFFSET + 64 * (16 + 1);
 constexpr int QUANT_PRODUCTS_OFFSET = SELECT_ROWS8_OFFSET + 128 * (8 + 1);
-static_assert(QUANT_PRODUCTS_OFFSET % 2 == 0, "float2 alignment");
-constexpr int SELECT_WORDS_OFFSET = QUANT_PRODUCTS_OFFSET + 2 * 64;
+// The products are filled at the kernel's start, so they lie above the load
+// and AQ buffers.
+static_assert(QUANT_PRODUCTS_OFFSET % 2 == 0 && QUANT_PRODUCTS_OFFSET >= LOAD_AQ_LOCAL_PEAK);
+constexpr int QUANT_PRODUCTS_SIDE = 9;
+constexpr int SELECT_WORDS_OFFSET =
+    QUANT_PRODUCTS_OFFSET + 2 * QUANT_PRODUCTS_SIDE * QUANT_PRODUCTS_SIDE;
 constexpr std::size_t SELECT_WORDS = 16 + 4 + 2 * 2 + 1;
 constexpr std::size_t REGION_LOCAL_PEAK = SELECT_WORDS_OFFSET + SELECT_WORDS;
 // The X/B horizontal-pass rows and coefficients, padded by region_row_index.
@@ -214,32 +220,36 @@ __device__ void gaborish_tile(const T* __restrict__ in, int tid, Store store) {
     }
 }
 
-// quant_products[8 sy + sx] = (qgsf / w, w / qgsf) for the Y DCT8 weight w of
-// position (sx, sy): the lanes of a warp reading distinct sx of one sy hit
-// distinct banks.
+// quant_products[9 sy + sx] = (qgsf / w, w / qgsf) for the Y DCT8 weight w of
+// position (min(sx, 7), min(sy, 7)), so that the unclamped nearest DCT8
+// positions of every candidate size index it directly: the lanes of a warp
+// reading distinct sx of one sy hit distinct banks.
 __device__ inline void init_quant_products(float2* __restrict__ quant_products, float qgsf,
                                            int tid) {
-    if (tid < 64) {
-        const DequantWeightPair w{DCT8_DEQUANT_PAIRS.w[1][(tid % 8) * 8 + tid / 8]};
+    if (tid < QUANT_PRODUCTS_SIDE * QUANT_PRODUCTS_SIDE) {
+        const int sx{min(tid % QUANT_PRODUCTS_SIDE, 7)};
+        const int sy{min(tid / QUANT_PRODUCTS_SIDE, 7)};
+        const DequantWeightPair w{DCT8_DEQUANT_PAIRS.w[1][sx * 8 + sy]};
         quant_products[tid] = make_float2(qgsf * w.inv_weight, w.weight / qgsf);
     }
 }
 
+// The quant_products entry of coefficient (fx, fy) of a side-n transform: its
+// nearest DCT8 position, ties away from zero.
+constexpr int quant_products_entry(int n, int fx, int fy) {
+    return QUANT_PRODUCTS_SIDE * ((fy * 8 + n / 2) / n) + (fx * 8 + n / 2) / n;
+}
+
+// Whether coefficient (fx, fy) of a side-n transform is in its LLF corner, which
+// the candidate costs exclude.
+constexpr bool in_llf(int n, int fx, int fy) {
+    return fx < n / 8 && fy < n / 8;
+}
+
 // Rate-distortion contribution of one Y candidate coefficient quantized with the
-// nearest DCT8 weight; the LLF corner is excluded.
-__device__ inline void accumulate_coeff_cost(float coeff, int fx, int fy, int n,
-                                             const float2* __restrict__ quant_products, float& dist,
+// products of its nearest DCT8 weight.
+__device__ inline void accumulate_coeff_cost(float coeff, float2 products, float& dist,
                                              float& rate) {
-    const int m{n / 8};
-    if (fx < m && fy < m) {
-        return;
-    }
-    // Nearest DCT8 position, ties away from zero.
-    int sx{(fx * 8 + n / 2) / n};
-    int sy{(fy * 8 + n / 2) / n};
-    sx = sx > 7 ? 7 : sx;
-    sy = sy > 7 ? 7 : sy;
-    const float2 products{quant_products[sy * 8 + sx]};
     const float q{rintf(coeff * products.x)};
     const float err{fmaf(q, products.y, -coeff)};
     dist += err * err;
@@ -338,63 +348,277 @@ __device__ inline float lane_group8_sum3(AqTerms t, int lane) {
 [[maybe_unused]] __device__ RegionMmaBasis REGION_BASES[2]{REGION_MMA_BASIS_DCT16,
                                                            REGION_MMA_BASIS_DCT8};
 
-// Coefficient (fx, fy) held in c[m] by lane `lane` of 32x32 warp `part` after
-// the vertical pass.
-__device__ inline int dct32_lane_fx(int lane, int m) {
-    return DCT_MMA ? dct32_mma_fx(lane, m) : lane;
+// Entry of coefficient (fx, fy) of the side-n transforms of a quadrant, relative
+// to the quadrant's first entry: for DCT8s, frequency (fx % 8, fy % 8) of block
+// (fx / 8, fy / 8).
+constexpr int quadrant_entry(int n, int fx, int fy) {
+    return n == 16 ? 16 * fx + fy : 64 * (2 * (fy / 8) + fx / 8) + 8 * (fx % 8) + fy % 8;
 }
 
-__device__ inline int dct32_lane_fy(int part, int lane, int m) {
-    return DCT_MMA ? dct32_mma_fy(part, lane, m) : 2 * m + part;
+// Whether index(a, lane, i) = index(a, lane, 0) + index(0, 0, i) for every
+// a < A, lane and i < I: a lane's accesses then take one base address and
+// immediate offsets.
+template <int A, int I, typename Index>
+constexpr bool splits_into_base_and_offsets(Index index) {
+    for (int a{0}; a < A; ++a) {
+        for (int lane{0}; lane < 32; ++lane) {
+            for (int i{0}; i < I; ++i) {
+                if (index(a, lane, i) != index(a, lane, 0) + index(0, 0, i)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
-// Each warp takes one candidate size: warps 0-3 the 8x8 candidates of tile
-// column block w, warps 4-5 the 16x16 candidates of tile column half w - 4,
-// warps 6-7 the even and odd frequencies of the 32x32 candidate. A lane
-// transforms one N-vector per pass: a tile row, then the rows of one fx. With
-// DCT_MMA, warps 6-7 instead compute coefficient rows fy in [0, 16) and
-// [16, 32): the vertical pass in the horizontal-pass slot, the horizontal pass
-// in the vertical-pass slot.
-//
-// Returns the region layout: byte q holds the side (8, 16 or 32) of the
-// transforms covering quadrant q, or 0 if the quadrant lies outside the image.
-// Only the chosen transforms' Y coefficients are stored to y_plane. Inlined, it
-// keeps the kernel's range of tid, so the lane and warp arithmetic stays
-// unsigned.
-__device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ select,
-                                                           std::size_t rbx, std::size_t rby,
-                                                           std::size_t bw, int tile_bw, int tile_bh,
-                                                           float qgsf, float lambda,
-                                                           std::int8_t* __restrict__ acs,
-                                                           __half* __restrict__ y_plane, int tid) {
-    const float* sharp_y{select};
-    float* rows32{select};
-    float* rows16{select + SELECT_ROWS16_OFFSET};
-    float* rows8{select + SELECT_ROWS8_OFFSET};
+// Whether the 32 lanes' accesses to the halves at index(a, lane, i) hit
+// distinct shared-memory banks or share words, for every a < A and i < I.
+template <int A, int I, typename Index>
+constexpr bool half_accesses_conflict_free(Index index) {
+    for (int a{0}; a < A; ++a) {
+        for (int i{0}; i < I; ++i) {
+            for (int l1{0}; l1 < 32; ++l1) {
+                for (int l2{0}; l2 < l1; ++l2) {
+                    const int w1{index(a, l1, i) / 2};
+                    const int w2{index(a, l2, i) / 2};
+                    if (w1 != w2 && w1 % 32 == w2 % 32) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// With DCT_MMA, each candidate size's Y coefficients are staged as halves in
+// its buffer, entry e of the region layout (quadrant_entry, quadrant q from
+// 256 q; a DCT32 at 32 fx + fy) at half stage_index(e), so that eight entries
+// from a multiple of 8 are one aligned 16-byte load.
+constexpr int stage_index(int e) {
+    return e + 8 * (e / 64);
+}
+
+constexpr int STAGE_FLOATS{stage_index(TILE_SAMPLES) / 2};
+constexpr int STAGE8_OFFSET{TILE_FLOATS};
+constexpr int STAGE16_OFFSET{STAGE8_OFFSET + STAGE_FLOATS};
+constexpr int STAGE32_OFFSET{STAGE16_OFFSET + STAGE_FLOATS};
+static_assert(STAGE8_OFFSET % 4 == 0 && STAGE_FLOATS % 4 == 0 &&
+              STAGE32_OFFSET + STAGE_FLOATS <= QUANT_PRODUCTS_OFFSET);
+
+// Staging index of y[i] of lane `lane`: of the side-N region transform of
+// quadrant q, or of 32x32 warp half `part`.
+template <int N>
+constexpr int quadrant_stage_index(int q, int lane, int i) {
+    return stage_index(256 * q +
+                       quadrant_entry(N, region_mma_fx(N, lane, i), region_mma_fy(N, lane, i)));
+}
+
+constexpr int whole32_stage_index(int part, int lane, int i) {
+    return stage_index(32 * dct32_mma_fx(lane, i) + dct32_mma_fy(part, lane, i));
+}
+
+static_assert(splits_into_base_and_offsets<4, 8>(quadrant_stage_index<8>) &&
+              half_accesses_conflict_free<4, 8>(quadrant_stage_index<8>));
+static_assert(splits_into_base_and_offsets<4, 8>(quadrant_stage_index<16>) &&
+              half_accesses_conflict_free<4, 8>(quadrant_stage_index<16>));
+static_assert(splits_into_base_and_offsets<2, 16>(whole32_stage_index) &&
+              half_accesses_conflict_free<2, 16>(whole32_stage_index));
+
+// The quant_products entry of y[i] of lane `lane` of a side-N region transform.
+template <int N>
+constexpr int region_products_index(int, int lane, int i) {
+    return quant_products_entry(N, region_mma_fx(N, lane, i) % N, region_mma_fy(N, lane, i) % N);
+}
+
+static_assert(splits_into_base_and_offsets<1, 8>(region_products_index<8>));
+static_assert(splits_into_base_and_offsets<1, 8>(region_products_index<16>));
+
+// lanes[i]: the lanes whose y[i] of a side-N region transform lies in the LLF
+// corner of its transform.
+struct RegionLlfLanes {
+    std::uint32_t lanes[8];
+};
+
+template <int N>
+constexpr RegionLlfLanes make_region_llf_lanes() {
+    RegionLlfLanes llf{};
+    for (int i{0}; i < 8; ++i) {
+        for (int lane{0}; lane < 32; ++lane) {
+            if (in_llf(N, region_mma_fx(N, lane, i) % N, region_mma_fy(N, lane, i) % N)) {
+                llf.lanes[i] |= 1u << lane;
+            }
+        }
+    }
+    return llf;
+}
+
+template <int N>
+inline constexpr RegionLlfLanes REGION_LLF_LANES{make_region_llf_lanes<N>()};
+
+// Full-warp sums of v[0], ..., v[V - 1] as one reduce-scatter: returns on lane
+// l the sum of v[l / (32 / V)]. Each halving step keeps the half of the values
+// selected by the lane's next bit and adds the partner's copy of that half.
+template <int V>
+__device__ __forceinline__ float warp_reduce_scatter(float (&v)[V], int lane) {
+    static_assert(V >= 1 && V <= 32 && (V & (V - 1)) == 0);
+#pragma unroll
+    for (int step{1}; step < V; step *= 2) {
+        const int h{V / (2 * step)};
+        const int off{16 / step};
+        const bool upper{(lane & off) != 0};
+#pragma unroll
+        for (int k{0}; k < h; ++k) {
+            // Loaded first: a conditional between the elements themselves
+            // would select their addresses and place v in local memory.
+            const float lo{v[k]};
+            const float hi{v[h + k]};
+            v[k] = (upper ? hi : lo) + __shfl_xor_sync(0xffffffffu, upper ? lo : hi, off);
+        }
+    }
+    float sum{v[0]};
+#pragma unroll
+    for (int off{16 / V}; off > 0; off /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    return sum;
+}
+
+constexpr float INF_COST{1.0e30f};
+
+// The selection words: the 8x8 costs of quadrant q in cost8[4 q + 2 dy + dx],
+// the 16x16 costs, the 32x32 partial distortions and rates of the two warp
+// halves, and the region layout.
+struct SelectWords {
+    float* cost8;
+    float* cost16;
+    float* dist32;
+    float* rate32;
+    std::uint32_t* layout;
+};
+
+__device__ inline SelectWords select_words(float* select) {
     float* cost8{select + SELECT_WORDS_OFFSET};
     float* cost16{cost8 + 16};
     float* dist32{cost16 + 4};
     float* rate32{dist32 + 2};
-    std::uint32_t* layout_word{reinterpret_cast<std::uint32_t*>(rate32 + 2)};
-    float2* quant_products{reinterpret_cast<float2*>(select + QUANT_PRODUCTS_OFFSET)};
-    init_quant_products(quant_products, qgsf, tid);
-    constexpr float INF{1.0e30f};
-    const int lane{tid % 32};
-    const int warp{tid / 32};
+    return {cost8, cost16, dist32, rate32, reinterpret_cast<std::uint32_t*>(rate32 + 2)};
+}
+
+// The side-N candidates of Y quadrant q on the tensor cores, from the operands
+// of region_mma_operands: stages their coefficients and writes their costs.
+template <int N>
+__device__ __forceinline__ void quadrant_candidates_mma(const std::uint32_t (&x_ops)[4],
+                                                        float offset, int q, int lane,
+                                                        const float2* __restrict__ quant_products,
+                                                        float* __restrict__ select,
+                                                        const SelectWords& words, int tile_bw,
+                                                        int tile_bh, float lambda) {
+    // The DCT8 blocks 2 dy + dx, or the one DCT16.
+    constexpr int TRANSFORMS{N == 8 ? 4 : 1};
+    float y[8];
+    region_mma_from_operands(REGION_BASES[N == 16 ? 0 : 1], N, x_ops, offset, lane, y);
+    __half* stage{reinterpret_cast<__half*>(select + (N == 8 ? STAGE8_OFFSET : STAGE16_OFFSET)) +
+                  quadrant_stage_index<N>(q, lane, 0)};
+    const float2* products{quant_products + region_products_index<N>(0, lane, 0)};
+    float sums[2 * TRANSFORMS]{};
+#pragma unroll
+    for (int i{0}; i < 8; ++i) {
+        stage[quadrant_stage_index<N>(0, 0, i)] = __float2half_rn(y[i]);
+        const int t{N == 8 ? 2 * (region_mma_fy(8, 0, i) / 8) + region_mma_fx(8, 0, i) / 8 : 0};
+        // A zero coefficient adds nothing, which excludes the LLF corner.
+        const bool llf{(REGION_LLF_LANES<N>.lanes[i] >> lane & 1u) != 0};
+        accumulate_coeff_cost(llf ? 0.0f : y[i], products[region_products_index<N>(0, 0, i)],
+                              sums[t], sums[TRANSFORMS + t]);
+    }
+    // Lanes 32 / (2 TRANSFORMS) apart hold the distortions of consecutive
+    // transforms, lanes 16 apart a transform's distortion and rate.
+    const float dist{warp_reduce_scatter(sums, lane)};
+    const float rate{__shfl_xor_sync(0xffffffffu, dist, 16)};
+    constexpr int LANES_PER_SUM{32 / (2 * TRANSFORMS)};
+    if (lane < 16 && lane % LANES_PER_SUM == 0) {
+        const int t{lane / LANES_PER_SUM};
+        const int bx{2 * (q % 2) + (N == 8 ? t % 2 : 0)};
+        const int by{2 * (q / 2) + (N == 8 ? t / 2 : 0)};
+        const bool fits{bx + N / 8 <= tile_bw && by + N / 8 <= tile_bh};
+        float* cost{N == 8 ? words.cost8 + 4 * q + t : words.cost16 + q};
+        *cost = fits ? candidate_cost(N, dist, rate, lambda) : INF_COST;
+    }
+}
+
+// The candidates on the tensor cores: warp w < 4 takes quadrant w at both sizes
+// from one operand load, warps 6-7 the 32x32 coefficient rows fy in
+// [16 (w - 6), 16 (w - 6) + 16). Each stages its coefficients and writes its
+// costs.
+[[maybe_unused]] __device__ __forceinline__ void select_candidates_mma(float* __restrict__ select,
+                                                                       const SelectWords& words,
+                                                                       int tile_bw, int tile_bh,
+                                                                       float lambda, int warp,
+                                                                       int lane) {
+    const float* sharp_y{select};
+    const float2* quant_products{reinterpret_cast<const float2*>(select + QUANT_PRODUCTS_OFFSET)};
+    if (warp < 4) {
+        std::uint32_t x_ops[4];
+        const float offset{region_mma_operands(
+            sharp_y + 16 * (warp / 2) * TILE_STRIDE + 16 * (warp % 2), TILE_STRIDE, lane, x_ops)};
+        quadrant_candidates_mma<8>(x_ops, offset, warp, lane, quant_products, select, words,
+                                   tile_bw, tile_bh, lambda);
+        quadrant_candidates_mma<16>(x_ops, offset, warp, lane, quant_products, select, words,
+                                    tile_bw, tile_bh, lambda);
+    } else if (warp >= 6) {
+        const int part{warp - 6};
+        std::uint32_t u[2][4];
+        const float offset{dct32_mma_vertical(DCT32_BASIS, sharp_y, TILE_STRIDE, part, lane, u)};
+        float c[16];
+        dct32_mma_horizontal(DCT32_BASIS, u, part, lane, offset, c);
+        __half* stage{reinterpret_cast<__half*>(select + STAGE32_OFFSET) +
+                      whole32_stage_index(part, lane, 0)};
+        float dist{0.0f};
+        float rate{0.0f};
+#pragma unroll
+        for (int m{0}; m < 16; ++m) {
+            stage[whole32_stage_index(0, 0, m)] = __float2half_rn(c[m]);
+            const int fx{dct32_mma_fx(lane, m)};
+            const int fy{dct32_mma_fy(part, lane, m)};
+            if (!in_llf(32, fx, fy)) {
+                accumulate_coeff_cost(c[m], quant_products[quant_products_entry(32, fx, fy)], dist,
+                                      rate);
+            }
+        }
+        dist = lane_group_sum<32>(dist);
+        rate = lane_group_sum<32>(rate);
+        if (lane == 0) {
+            words.dist32[part] = dist;
+            words.rate32[part] = rate;
+        }
+    }
+}
+
+// The candidates with butterfly DCTs. Each warp takes one candidate size: warps
+// 0-3 the 8x8 candidates of tile column block w, warps 4-5 the 16x16
+// candidates of tile column half w - 4, warps 6-7 the even and odd frequencies
+// of the 32x32 candidate. A lane transforms one N-vector per pass: a tile row,
+// then the rows of one fx, whose coefficients it keeps in c: (fx, fy) in
+// c[fy], or c[m] for fy = 2 m + w - 6 of the 32x32 candidate.
+[[maybe_unused]] __device__ __forceinline__ void select_candidates_butterfly(
+    float* __restrict__ select, const SelectWords& words, int tile_bw, int tile_bh, float lambda,
+    int warp, int lane, float (&c)[16]) {
+    const float* sharp_y{select};
+    float* rows32{select};
+    float* rows16{select + SELECT_ROWS16_OFFSET};
+    float* rows8{select + SELECT_ROWS8_OFFSET};
+    const float2* quant_products{reinterpret_cast<const float2*>(select + QUANT_PRODUCTS_OFFSET)};
     const int part32{warp - 6};
 
     // Horizontal pass, lane r on tile row r. Rows32 overlaps sharp Y, so the
     // rows are stored once every warp has loaded its pixels.
     float h[16];
-    std::uint32_t u32[2][4];
-    float offset32;
     const float* pixel_row{sharp_y + lane * TILE_STRIDE};
     if (warp < 4) {
         dct_vector<8, 8>(pixel_row + 8 * warp, 0, h);
     } else if (warp < 6) {
         dct_vector<16, 16>(pixel_row + 16 * (warp - 4), 0, h);
-    } else if constexpr (DCT_MMA) {
-        offset32 = dct32_mma_vertical(DCT32_BASIS, sharp_y, TILE_STRIDE, part32, lane, u32);
     } else {
         dct_vector<32, 16>(pixel_row, part32, h);
     }
@@ -414,7 +638,7 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
         for (int fx{0}; fx < 16; ++fx) {
             dst[fx * 17] = h[fx];
         }
-    } else if (!DCT_MMA) {
+    } else {
 #pragma unroll
         for (int m{0}; m < 16; ++m) {
             rows32[(2 * m + part32) * 33 + lane] = h[m];
@@ -424,7 +648,6 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
 
     // Vertical pass, lane v on vector 32 w + v of its size (w relative to the
     // first warp of that size), and the candidates' costs.
-    float c[16];
     if (warp < 4) {
         const int rb{lane / 8};
         const int fx{lane % 8};
@@ -434,14 +657,17 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
 #pragma unroll
         for (int fy{0}; fy < 8; ++fy) {
             c[fy] *= DCT2D_SCALE<8>;
-            accumulate_coeff_cost(c[fy], fx, fy, 8, quant_products, dist, rate);
+            if (!in_llf(8, fx, fy)) {
+                accumulate_coeff_cost(c[fy], quant_products[quant_products_entry(8, fx, fy)], dist,
+                                      rate);
+            }
         }
         dist = lane_group_sum<8>(dist);
         rate = lane_group_sum<8>(rate);
         const bool inside{warp < tile_bw && rb < tile_bh};
         if (fx == 0) {
-            cost8[8 * (rb / 2) + 4 * (warp / 2) + 2 * (rb % 2) + warp % 2] =
-                inside ? candidate_cost(8, dist, rate, lambda) : INF;
+            words.cost8[8 * (rb / 2) + 4 * (warp / 2) + 2 * (rb % 2) + warp % 2] =
+                inside ? candidate_cost(8, dist, rate, lambda) : INF_COST;
         }
     } else if (warp < 6) {
         const int ch{warp - 4};
@@ -453,40 +679,54 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
 #pragma unroll
         for (int fy{0}; fy < 16; ++fy) {
             c[fy] *= DCT2D_SCALE<16>;
-            accumulate_coeff_cost(c[fy], fx, fy, 16, quant_products, dist, rate);
+            if (!in_llf(16, fx, fy)) {
+                accumulate_coeff_cost(c[fy], quant_products[quant_products_entry(16, fx, fy)], dist,
+                                      rate);
+            }
         }
         dist = lane_group_sum<16>(dist);
         rate = lane_group_sum<16>(rate);
         const bool fit16{2 * ch + 2 <= tile_bw && 2 * rb + 2 <= tile_bh};
         if (fx == 0) {
-            cost16[2 * rb + ch] = fit16 ? candidate_cost(16, dist, rate, lambda) : INF;
+            words.cost16[2 * rb + ch] = fit16 ? candidate_cost(16, dist, rate, lambda) : INF_COST;
         }
     } else {
-        if constexpr (DCT_MMA) {
-            dct32_mma_horizontal(DCT32_BASIS, u32, part32, lane, offset32, c);
-        } else {
-            dct_vector<32, 16>(rows32 + lane * 33, part32, c);
-        }
+        dct_vector<32, 16>(rows32 + lane * 33, part32, c);
         float dist{0.0f};
         float rate{0.0f};
 #pragma unroll
         for (int m{0}; m < 16; ++m) {
-            // The tensor-core basis includes the scale.
-            if constexpr (!DCT_MMA) {
-                c[m] *= DCT2D_SCALE<32>;
+            c[m] *= DCT2D_SCALE<32>;
+            const int fy{2 * m + part32};
+            if (!in_llf(32, lane, fy)) {
+                accumulate_coeff_cost(c[m], quant_products[quant_products_entry(32, lane, fy)],
+                                      dist, rate);
             }
-            accumulate_coeff_cost(c[m], dct32_lane_fx(lane, m), dct32_lane_fy(part32, lane, m), 32,
-                                  quant_products, dist, rate);
         }
         dist = lane_group_sum<32>(dist);
         rate = lane_group_sum<32>(rate);
         if (lane == 0) {
-            dist32[part32] = dist;
-            rate32[part32] = rate;
+            words.dist32[part32] = dist;
+            words.rate32[part32] = rate;
         }
     }
-    __syncthreads();
+}
 
+// Decides the region layout from the candidates' costs once every warp has
+// written them, and writes each block's transform signal to acs. Byte q of the
+// layout holds the side (8, 16 or 32) of the transforms covering quadrant q, or
+// 0 if the quadrant lies outside the image.
+__device__ __forceinline__ std::uint32_t decide_layout(const SelectWords& words, std::size_t rbx,
+                                                       std::size_t rby, std::size_t bw, int tile_bw,
+                                                       int tile_bh, float lambda,
+                                                       std::int8_t* __restrict__ acs, int warp,
+                                                       int lane) {
+    const float* cost8{words.cost8};
+    const float* cost16{words.cost16};
+    const float* dist32{words.dist32};
+    const float* rate32{words.rate32};
+    std::uint32_t* layout_word{words.layout};
+    __syncthreads();
     // Lane q < 4 of warp 0 decides quadrant q, whose 8x8 costs are cost8[4 q +
     // 2 dy + dx]; lane l < 16 then writes the signal of block (l % 4, l / 4).
     if (warp == 0 && lane < 16) {
@@ -544,14 +784,53 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
         }
     }
     __syncthreads();
-    const std::uint32_t layout{*layout_word};
+    return *layout_word;
+}
 
+// Stores the chosen staged Y coefficients: thread t < 128 the layout's entries
+// [8 t, 8 t + 8).
+[[maybe_unused]] __device__ __forceinline__ void store_staged_y(
+    const float* __restrict__ select, std::uint32_t layout, std::size_t rbx, std::size_t rby,
+    std::size_t bw, int tile_bw, int tile_bh, __half* __restrict__ y_plane, int tid) {
+    if (tid >= 128) {
+        return;
+    }
+    const int k{8 * tid};
+    const int q{k / 256};
+    const int n{layout == WHOLE32_LAYOUT ? 32 : quadrant_side(layout, q)};
+    const int stage_offset{n == 8 ? STAGE8_OFFSET : n == 16 ? STAGE16_OFFSET : STAGE32_OFFSET};
+    const uint4 halves{*reinterpret_cast<const uint4*>(
+        reinterpret_cast<const __half*>(select + stage_offset) + stage_index(k))};
+    const std::size_t qbx{rbx + 2 * static_cast<std::size_t>(q % 2)};
+    const std::size_t qby{rby + 2 * static_cast<std::size_t>(q / 2)};
+    const int block{(k % 256) / 64};
+    if (n == 32) {
+        *reinterpret_cast<uint4*>(
+            y_plane + covered_plane_slot(32, rbx, rby, bw, static_cast<std::size_t>(k))) = halves;
+    } else if (n == 16) {
+        *reinterpret_cast<uint4*>(
+            y_plane + covered_plane_slot(16, qbx, qby, bw, static_cast<std::size_t>(k % 256))) =
+            halves;
+    } else if (n == 8 && 2 * (q % 2) + block % 2 < tile_bw && 2 * (q / 2) + block / 2 < tile_bh) {
+        *reinterpret_cast<uint4*>(y_plane +
+                                  covered_plane_slot(8, qbx + static_cast<std::size_t>(block % 2),
+                                                     qby + static_cast<std::size_t>(block / 2), bw,
+                                                     static_cast<std::size_t>(k % 64))) = halves;
+    }
+}
+
+// Stores the chosen Y coefficients of select_candidates_butterfly.
+[[maybe_unused]] __device__ __forceinline__ void store_butterfly_y(
+    float* __restrict__ select, std::uint32_t layout, std::size_t rbx, std::size_t rby,
+    std::size_t bw, int tile_bw, int tile_bh, const float (&c)[16], __half* __restrict__ y_plane,
+    int warp, int lane, int tid) {
+    float* rows32{select};
     if (layout == WHOLE32_LAYOUT) {
         // Gathered in rows32 for coalesced stores, four per thread.
         if (warp >= 6) {
 #pragma unroll
             for (int m{0}; m < 16; ++m) {
-                rows32[dct32_lane_fx(lane, m) * 33 + dct32_lane_fy(part32, lane, m)] = c[m];
+                rows32[lane * 33 + 2 * m + warp - 6] = c[m];
             }
         }
         __syncthreads();
@@ -579,7 +858,37 @@ __device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ s
             store_half8(dst + 8, c + 8);
         }
     }
-    return layout;
+}
+
+// Selects the tile's Y transforms: with DCT_MMA the candidates run on the
+// tensor cores, otherwise as butterflies. Returns the region layout (see
+// decide_layout); only the chosen transforms' Y coefficients are stored to
+// y_plane. Inlined, it keeps the kernel's range of tid, so the lane and warp
+// arithmetic stays unsigned.
+__device__ __forceinline__ std::uint32_t select_transforms(float* __restrict__ select,
+                                                           std::size_t rbx, std::size_t rby,
+                                                           std::size_t bw, int tile_bw, int tile_bh,
+                                                           float lambda,
+                                                           std::int8_t* __restrict__ acs,
+                                                           __half* __restrict__ y_plane, int tid) {
+    const SelectWords words{select_words(select)};
+    const int lane{tid % 32};
+    const int warp{tid / 32};
+    if constexpr (DCT_MMA) {
+        select_candidates_mma(select, words, tile_bw, tile_bh, lambda, warp, lane);
+        const std::uint32_t layout{
+            decide_layout(words, rbx, rby, bw, tile_bw, tile_bh, lambda, acs, warp, lane)};
+        store_staged_y(select, layout, rbx, rby, bw, tile_bw, tile_bh, y_plane, tid);
+        return layout;
+    } else {
+        float c[16];
+        select_candidates_butterfly(select, words, tile_bw, tile_bh, lambda, warp, lane, c);
+        const std::uint32_t layout{
+            decide_layout(words, rbx, rby, bw, tile_bw, tile_bh, lambda, acs, warp, lane)};
+        store_butterfly_y(select, layout, rbx, rby, bw, tile_bw, tile_bh, c, y_plane, warp, lane,
+                          tid);
+        return layout;
+    }
 }
 
 // Shared-memory index of region entry k (a horizontal-pass row entry or a
@@ -601,13 +910,6 @@ constexpr int region_row_index(int k) {
 // warp w takes quadrant w / 2: a DCT16 puts X on lanes 0-15 and B on 16-31
 // with the even or odd frequencies (w % 2); the DCT8s put column w % 2 (rows)
 // or channel w % 2 (coefficients) on all lanes.
-
-// Entry of coefficient (fx, fy) of the side-n transforms of a quadrant, relative
-// to the quadrant's first entry: for DCT8s, frequency (fx % 8, fy % 8) of block
-// (fx / 8, fy / 8).
-constexpr int quadrant_entry(int n, int fx, int fy) {
-    return n == 16 ? 16 * fx + fy : 64 * (2 * (fy / 8) + fx / 8) + 8 * (fx % 8) + fy % 8;
-}
 
 // The X (0) and B (1) buffers of the X/B pass. Selecting a channel per lane
 // from an array of pointers would place the array on the stack, and the
@@ -719,23 +1021,6 @@ template <int N>
 constexpr int quadrant_mma_index(int q, int lane, int i) {
     return region_row_index(
         256 * q + quadrant_entry(N, region_mma_fx(N, lane, i), region_mma_fy(N, lane, i)));
-}
-
-// Whether index(a, lane, i) = index(a, lane, 0) + index(0, 0, i) for every
-// a < A, lane and i < I: a lane's stores then take one base address and
-// immediate offsets.
-template <int A, int I, typename Index>
-constexpr bool splits_into_base_and_offsets(Index index) {
-    for (int a{0}; a < A; ++a) {
-        for (int lane{0}; lane < 32; ++lane) {
-            for (int i{0}; i < I; ++i) {
-                if (index(a, lane, i) != index(a, lane, 0) + index(0, 0, i)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
 }
 
 static_assert(splits_into_base_and_offsets<2, 16>(whole32_mma_index));
@@ -964,6 +1249,7 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     const int tid{static_cast<int>(threadIdx.x)};
     const int lane{tid % 32};
     const int warp{tid / 32};
+    init_quant_products(reinterpret_cast<float2*>(workspace + QUANT_PRODUCTS_OFFSET), qgsf, tid);
 
     // Load the padded tile and compute XYB into shared memory. Lane x of warp w
     // converts tile column x of padded rows w, w + 8, ..., and the last
@@ -1112,7 +1398,7 @@ __global__ void __launch_bounds__(FRONTEND_THREADS, FRONTEND_BLOCKS_PER_SM[COMPI
     __syncthreads();
 
     const std::size_t cplane{bw * bh * COEFFS_PER_BLOCK};
-    const std::uint32_t layout{select_transforms(workspace, tbx0, tby0, bw, tile_bw, tile_bh, qgsf,
+    const std::uint32_t layout{select_transforms(workspace, tbx0, tby0, bw, tile_bw, tile_bh,
                                                  lambda, acs, coeffs + cplane, tid)};
     // Sharp B overlaps the selection rows.
     __syncthreads();

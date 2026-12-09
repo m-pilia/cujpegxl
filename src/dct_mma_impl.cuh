@@ -350,19 +350,14 @@ constexpr RegionMmaBasis make_region_mma_basis(int n) {
 inline constexpr RegionMmaBasis REGION_MMA_BASIS_DCT16{make_region_mma_basis(16)};
 inline constexpr RegionMmaBasis REGION_MMA_BASIS_DCT8{make_region_mma_basis(8)};
 
-// Region transform of side n (warp-uniform, with `basis` its basis) of the
-// 16x16 region X (row-major with `stride` floats per row): y[4 j + e] is C
-// element e of n-tile j of Y = B (X - offset) B^T plus the offset at each
-// transform's (0, 0), i.e. coefficient
-// (region_mma_fx(n, lane, 4 j + e), region_mma_fy(n, lane, 4 j + e)). The
-// offset is the mean of X.
-__device__ __forceinline__ void region_mma(const RegionMmaBasis& basis, int n,
-                                           const float* __restrict__ x, int stride, int lane,
-                                           float (&y)[8]) {
+// The B operand registers of a region transform's vertical pass over the 16x16
+// region X (row-major with `stride` floats per row), x_ops[2 j + r] for
+// register r of n-tile j, as X minus the returned offset, the mean of X. They
+// serve the transforms of either side.
+__device__ __forceinline__ float region_mma_operands(const float* __restrict__ x, int stride,
+                                                     int lane, std::uint32_t (&x_ops)[4]) {
     const int g{lane / 4};
     const int t{lane % 4};
-    std::uint32_t a[4];
-    load_fragment(basis.rows[lane], a);
     // v[j][r][i]: half i of B operand register r of n-tile j, X column 8 j + g.
     float v[2][2][2];
     float sum{0.0f};
@@ -382,11 +377,30 @@ __device__ __forceinline__ void region_mma(const RegionMmaBasis& basis, int n,
         sum += __shfl_xor_sync(0xffffffffu, sum, mask);
     }
     const float offset{sum * (1.0f / 256.0f)};
+#pragma unroll
+    for (int j{0}; j < 2; ++j) {
+#pragma unroll
+        for (int r{0}; r < 2; ++r) {
+            x_ops[2 * j + r] = pack_half2(v[j][r][0] - offset, v[j][r][1] - offset);
+        }
+    }
+    return offset;
+}
+
+// Region transform of side n (warp-uniform, with `basis` its basis) from the
+// operands and offset of region_mma_operands: y[4 j + e] is C element e of
+// n-tile j of Y = B (X - offset) B^T plus the offset at each transform's
+// (0, 0), i.e. coefficient (region_mma_fx(n, lane, 4 j + e),
+// region_mma_fy(n, lane, 4 j + e)).
+__device__ __forceinline__ void region_mma_from_operands(const RegionMmaBasis& basis, int n,
+                                                         const std::uint32_t (&x_ops)[4],
+                                                         float offset, int lane, float (&y)[8]) {
+    std::uint32_t a[4];
+    load_fragment(basis.rows[lane], a);
     float acc[2][4]{};
 #pragma unroll
     for (int j{0}; j < 2; ++j) {
-        mma_m16n8k16(acc[j], a, pack_half2(v[j][0][0] - offset, v[j][0][1] - offset),
-                     pack_half2(v[j][1][0] - offset, v[j][1][1] - offset));
+        mma_m16n8k16(acc[j], a, x_ops[2 * j], x_ops[2 * j + 1]);
     }
     const std::uint32_t u[4]{pack_half2(acc[0][0], acc[0][1]), pack_half2(acc[0][2], acc[0][3]),
                              pack_half2(acc[1][0], acc[1][1]), pack_half2(acc[1][2], acc[1][3])};
@@ -411,6 +425,16 @@ __device__ __forceinline__ void region_mma(const RegionMmaBasis& basis, int n,
             y[6] += offset;
         }
     }
+}
+
+// Region transform of side n of the 16x16 region X, as
+// region_mma_from_operands.
+__device__ __forceinline__ void region_mma(const RegionMmaBasis& basis, int n,
+                                           const float* __restrict__ x, int stride, int lane,
+                                           float (&y)[8]) {
+    std::uint32_t x_ops[4];
+    const float offset{region_mma_operands(x, stride, lane, x_ops)};
+    region_mma_from_operands(basis, n, x_ops, offset, lane, y);
 }
 
 constexpr int region_mma_fx(int n, int lane, int i) {
