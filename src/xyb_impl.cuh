@@ -25,25 +25,18 @@ constexpr float M20{0.24342268924547819f};
 constexpr float M21{0.20476744424496821f};
 constexpr float M22{1.0f - M20 - M21};
 constexpr float OPSIN_BIAS{0.0037930732552754493f};
-// The correctly rounded cube root of OPSIN_BIAS, which cbrt_normal returns for it.
+constexpr float THIRD{1.0f / 3.0f};
+// The correctly rounded cube root of OPSIN_BIAS, which pow_normal(OPSIN_BIAS,
+// THIRD) returns.
 constexpr float CBRT_OPSIN_BIAS{0x1.3f64eap-3f};
 
 constexpr float CHROMA_CENTER{128.0f / 255.0f};
 
-// libdevice's __powf and CUDA 12's cbrtf without their handling of denormal,
-// zero, negative and infinite operands: the flushing lg2 and ex2 give
-// libdevice's results while the lg2 operand is normal and the ex2 operand is at
-// least -126.
+// libdevice's __powf without its handling of denormal, zero, negative and
+// infinite operands: the flushing lg2 and ex2 give libdevice's results while the
+// lg2 operand is normal and the ex2 operand is at least -126.
 __device__ inline float pow_normal(float base, float exponent) {
     return __nvvm_ex2_approx_ftz_f(exponent * __nvvm_lg2_approx_ftz_f(base));
-}
-
-// cbrtf(v) for positive normal v: CUDA 12 libdevice's estimate and Newton step.
-__device__ inline float cbrt_normal(float v) {
-    constexpr float THIRD{1.0f / 3.0f};
-    const float estimate{__nvvm_ex2_approx_ftz_f(THIRD * __nvvm_lg2_approx_ftz_f(v))};
-    const float residual{fmaf(__nvvm_rcp_approx_ftz_f(estimate * estimate), -v, estimate)};
-    return fmaf(residual, -THIRD, estimate);
 }
 
 // The power's base is at least 0.055 / 1.055 for encoded in [0, 1], where the
@@ -79,9 +72,9 @@ __device__ inline float3 linear_rgb_to_xyb(float3 rgb) {
     const float g{rgb.y};
     const float b{rgb.z};
     // r, g and b are non-negative, so the mixes are at least OPSIN_BIAS.
-    const float m0{cbrt_normal(M00 * r + M01 * g + M02 * b + OPSIN_BIAS) - CBRT_OPSIN_BIAS};
-    const float m1{cbrt_normal(M10 * r + M11 * g + M12 * b + OPSIN_BIAS) - CBRT_OPSIN_BIAS};
-    const float m2{cbrt_normal(M20 * r + M21 * g + M22 * b + OPSIN_BIAS) - CBRT_OPSIN_BIAS};
+    const float m0{pow_normal(M00 * r + M01 * g + M02 * b + OPSIN_BIAS, THIRD) - CBRT_OPSIN_BIAS};
+    const float m1{pow_normal(M10 * r + M11 * g + M12 * b + OPSIN_BIAS, THIRD) - CBRT_OPSIN_BIAS};
+    const float m2{pow_normal(M20 * r + M21 * g + M22 * b + OPSIN_BIAS, THIRD) - CBRT_OPSIN_BIAS};
 
     return {0.5f * (m0 - m1), 0.5f * (m0 + m1), m2};
 }

@@ -12,11 +12,6 @@
 namespace cujpegxl {
 namespace {
 
-struct CbrtPair {
-    __device__ float candidate(float v) const { return cbrt_normal(v); }
-    __device__ float reference(float v) const { return cbrtf(v); }
-};
-
 struct PowPair {
     float exponent;
     __device__ float candidate(float v) const { return pow_normal(v, exponent); }
@@ -29,7 +24,7 @@ struct SrgbToLinearClampPair {
 };
 
 struct CbrtOpsinBiasPair {
-    __device__ float candidate(float v) const { return cbrt_normal(v); }
+    __device__ float candidate(float v) const { return pow_normal(v, THIRD); }
     __device__ float reference(float) const { return CBRT_OPSIN_BIAS; }
 };
 
@@ -67,11 +62,6 @@ std::optional<Mismatches> count_mismatches(Pair pair, std::uint32_t first_bits,
 }
 
 }  // namespace
-
-std::optional<Mismatches> cbrt_normal_mismatches(std::uint32_t first_bits,
-                                                 std::uint32_t last_bits) {
-    return count_mismatches(CbrtPair{}, first_bits, last_bits);
-}
 
 std::optional<Mismatches> pow_normal_mismatches(float exponent, std::uint32_t first_bits,
                                                 std::uint32_t last_bits) {
