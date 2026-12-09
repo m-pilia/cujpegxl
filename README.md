@@ -18,12 +18,14 @@ This project is a GPU-accelerated CUDA implementation of a JPEG XL encoder, cove
 
 ## Speed
 
+Encoding 4K frames at Butteraugli distance 1.0:
+
 | Platform   | fps  |
 |------------|------|
 | GTX 1080Ti |  325 |
-| Tegra T234 |  64  |
+| Tegra T234 |   80 |
 
-On a T234 SoC (15 W mode) encoding a 4K frame uses 16 ms of GPU time and 36 ms of CPU core time.
+On a T234 SoC (15 W mode) encoding a 4K frame uses about 11 ms of GPU time and 20-30 ms of CPU core time.
 
 Maximum throughput can be achieved by pipelining multiple frames. Optimal pipeline depth depends on the target hardware, the results above use a depth of 3 frames on the 1080Ti and 2 frames on the T234.
 
