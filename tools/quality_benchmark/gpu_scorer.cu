@@ -11,10 +11,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
-#include <cuda_runtime.h>
+#include "cuda_common.cuh"
 
 namespace cujpegxl::tools {
 namespace {
@@ -25,7 +23,6 @@ constexpr double SIGMA{1.5};
 constexpr float C2{0.0009f};
 constexpr double PSNR_OF_IDENTICAL{99.0};
 
-constexpr std::uint32_t THREADS{256};
 constexpr std::uint32_t PSNR_BLOCKS{1024};
 constexpr std::uint32_t SUM_BLOCKS{128};
 // Per channel: SSIM error, artifact and detail lost, each as sum and sum of
@@ -33,7 +30,6 @@ constexpr std::uint32_t SUM_BLOCKS{128};
 constexpr std::size_t SUMS{6};
 constexpr std::size_t PARTIALS_PER_SCALE{3 * SUM_BLOCKS * SUMS};
 
-constexpr std::int32_t WARP{32};
 constexpr std::uint32_t ROW_WARPS{2};
 // Input columns held per row by the row blur: two chunks of WARP columns.
 constexpr std::int32_t ROW_WINDOW{2 * WARP};
@@ -158,38 +154,9 @@ constexpr std::array<double, 108> WEIGHTS{0.0,
                                           0.0,
                                           0.00010854057858411537};
 
-void check(cudaError_t error, const char* what) {
-    if (error != cudaSuccess) {
-        throw std::runtime_error(std::string{what} + " failed: " + cudaGetErrorString(error));
-    }
-}
-
-template <typename T>
-DevicePtr<T> allocate(std::size_t count) {
-    void* device{nullptr};
-    check(cudaMalloc(&device, count * sizeof(T)), "cudaMalloc");
-    return DevicePtr<T>{static_cast<T*>(device)};
-}
-
-std::uint32_t blocks(std::size_t threads) {
-    return static_cast<std::uint32_t>((threads + THREADS - 1) / THREADS);
-}
-
-__device__ std::size_t thread_index() {
-    return static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-}
-
-__global__ void __launch_bounds__(THREADS)
-    srgb_to_linear(const std::uint8_t* __restrict__ rgb, const float* __restrict__ table,
-                   std::size_t pixels, float* __restrict__ linear) {
-    static_assert(THREADS == 256, "one table entry per thread");
-    __shared__ float shared_table[256];
-    shared_table[threadIdx.x] = table[threadIdx.x];
-    __syncthreads();
-    const std::size_t i{thread_index()};
-    if (i < 3 * pixels) {
-        linear[(i % 3) * pixels + i / 3] = shared_table[rgb[i]];
-    }
+int selected(int device) {
+    check(cudaSetDevice(device), "cudaSetDevice");
+    return device;
 }
 
 __global__ void downsample(const float* __restrict__ in, std::uint32_t in_width,
@@ -534,19 +501,18 @@ double ssimulacra2(const std::vector<double>& partials, const std::vector<std::s
 
 }  // namespace
 
-void CudaFree::operator()(void* device) const {
-    cudaFree(device);
-}
-
 GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::uint32_t height,
                      int device)
-    : device_{device}, size_{width, height}, gaussian_{recursive_gaussian(SIGMA)} {
+    : device_{selected(device)},
+      size_{width, height},
+      gaussian_{recursive_gaussian(SIGMA)},
+      reference_rgb_{uploaded(reference, 3 * size_.pixels())},
+      butteraugli_{reference_rgb_.get(), width, height} {
     assert(width > 0 && height > 0);
     // The row blur's window must hold the 2 * radius + 4 columns of one step.
     assert(2 * gaussian_.radius + 4 <= WARP);
-    check(cudaSetDevice(device_), "cudaSetDevice");
-    for (Size size{size_}; scales_.size() < NUM_SCALES && size.width >= MIN_SCALE_SIZE &&
-                           size.height >= MIN_SCALE_SIZE;) {
+    for (ImageSize size{size_}; scales_.size() < NUM_SCALES && size.width >= MIN_SCALE_SIZE &&
+                                size.height >= MIN_SCALE_SIZE;) {
         if (!scales_.empty()) {
             size = {(size.width + 1) / 2, (size.height + 1) / 2};
         }
@@ -554,14 +520,11 @@ GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::ui
     }
 
     const std::array<float, 256> table{srgb_to_linear_table()};
-    srgb_to_linear_ = allocate<float>(table.size());
-    check(cudaMemcpy(srgb_to_linear_.get(), table.data(), sizeof(table), cudaMemcpyHostToDevice),
-          "cudaMemcpy");
+    srgb_to_linear_ = uploaded(table.data(), table.size());
     const std::size_t pixels{size_.pixels()};
-    reference_rgb_ = allocate<std::uint8_t>(3 * pixels);
     distorted_rgb_ = allocate<std::uint8_t>(3 * pixels);
     linear_[0] = allocate<float>(3 * pixels);
-    linear_[1] = allocate<float>(3 * Size{(width + 1) / 2, (height + 1) / 2}.pixels());
+    linear_[1] = allocate<float>(3 * ImageSize{(width + 1) / 2, (height + 1) / 2}.pixels());
     xyb_ = allocate<float>(3 * pixels);
     mu_ = allocate<float>(3 * pixels);
     sigma_sq_ = allocate<float>(3 * pixels);
@@ -570,7 +533,7 @@ GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::ui
     partial_sums_ = allocate<double>(NUM_SCALES * PARTIALS_PER_SCALE);
     squared_error_ = allocate<unsigned long long>(1);
 
-    load_linear(reference, reference_rgb_.get());
+    load_linear(reference_rgb_.get());
     for (std::size_t scale{0}; scale < scales_.size(); ++scale) {
         const std::size_t samples{3 * scales_[scale].pixels()};
         ReferenceScale& planes{reference_.emplace_back(ReferenceScale{
@@ -584,7 +547,9 @@ GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::ui
 
 Scores GpuScorer::score(const std::uint8_t* distorted) {
     check(cudaSetDevice(device_), "cudaSetDevice");
-    load_linear(distorted, distorted_rgb_.get());
+    check(cudaMemcpy(distorted_rgb_.get(), distorted, 3 * size_.pixels(), cudaMemcpyHostToDevice),
+          "cudaMemcpy");
+    load_linear(distorted_rgb_.get());
     check(cudaMemset(squared_error_.get(), 0, sizeof(unsigned long long)), "cudaMemset");
     squared_error<<<PSNR_BLOCKS, THREADS>>>(reference_rgb_.get(), distorted_rgb_.get(),
                                             3 * size_.pixels(), squared_error_.get());
@@ -592,7 +557,7 @@ Scores GpuScorer::score(const std::uint8_t* distorted) {
 
     std::vector<std::size_t> pixels{};
     for (std::size_t scale{0}; scale < scales_.size(); ++scale) {
-        const Size size{scales_[scale]};
+        const ImageSize size{scales_[scale]};
         const ReferenceScale& reference{reference_[scale]};
         positive_xyb(scale, xyb_.get());
         blur(Plain{xyb_.get()}, size, mu_.get());
@@ -615,21 +580,18 @@ Scores GpuScorer::score(const std::uint8_t* distorted) {
                      cudaMemcpyDeviceToHost),
           "cudaMemcpy");
     return Scores{.psnr = psnr(total_squared_error, 3 * size_.pixels()),
-                  .ssimulacra2 = ssimulacra2(partials, pixels)};
+                  .ssimulacra2 = ssimulacra2(partials, pixels),
+                  .butteraugli = butteraugli_.score(distorted_rgb_.get())};
 }
 
-void GpuScorer::load_linear(const std::uint8_t* rgb, std::uint8_t* device_rgb) {
-    const std::size_t pixels{size_.pixels()};
-    check(cudaMemcpy(device_rgb, rgb, 3 * pixels, cudaMemcpyHostToDevice), "cudaMemcpy");
-    srgb_to_linear<<<blocks(3 * pixels), THREADS>>>(device_rgb, srgb_to_linear_.get(), pixels,
-                                                    linear_[0].get());
-    check(cudaGetLastError(), "srgb_to_linear");
+void GpuScorer::load_linear(const std::uint8_t* rgb) {
+    lookup_planar(rgb, srgb_to_linear_.get(), size_.pixels(), linear_[0].get());
 }
 
 void GpuScorer::positive_xyb(std::size_t scale, float* xyb) {
-    const Size size{scales_[scale]};
+    const ImageSize size{scales_[scale]};
     if (scale > 0) {
-        const Size previous{scales_[scale - 1]};
+        const ImageSize previous{scales_[scale - 1]};
         downsample<<<blocks(3 * size.pixels()), THREADS>>>(
             linear_[(scale - 1) % 2].get(), previous.width, previous.height,
             linear_[scale % 2].get(), size.width, size.height);
@@ -641,7 +603,7 @@ void GpuScorer::positive_xyb(std::size_t scale, float* xyb) {
 }
 
 template <typename Source>
-void GpuScorer::blur(const Source& source, Size size, float* out) {
+void GpuScorer::blur(const Source& source, ImageSize size, float* out) {
     constexpr std::uint32_t ROWS_PER_BLOCK{ROW_WARPS * WARP};
     const std::uint32_t rows{3 * size.height};
     blur_rows<<<(rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, ROWS_PER_BLOCK>>>(

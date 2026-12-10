@@ -52,7 +52,8 @@ NB_MODULE(pygpumetrics, m) {
     m.doc() = "GPU image-quality metrics for the quality benchmark";
     nb::class_<cujpegxl::tools::Scores>(m, "Scores")
         .def_ro("psnr", &cujpegxl::tools::Scores::psnr)
-        .def_ro("ssimulacra2", &cujpegxl::tools::Scores::ssimulacra2);
+        .def_ro("ssimulacra2", &cujpegxl::tools::Scores::ssimulacra2)
+        .def_ro("butteraugli", &cujpegxl::tools::Scores::butteraugli);
     nb::class_<Scorer>(m, "Scorer")
         .def(nb::init<const RgbImage&, int>(), "reference"_a, "device"_a = 0)
         .def("score", &Scorer::score, "distorted"_a);

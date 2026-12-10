@@ -43,8 +43,17 @@ cc_library(
 cuda_library(
     name = "gpu_scorer",
     testonly = True,
-    srcs = ["gpu_scorer.cu"],
-    hdrs = ["gpu_scorer.h"],
+    srcs = [
+        "cuda_common.cu",
+        "cuda_common.cuh",
+        "gpu_butteraugli.cu",
+        "gpu_scorer.cu",
+    ],
+    hdrs = [
+        "gpu_butteraugli.h",
+        "gpu_scorer.h",
+        "gpu_types.h",
+    ],
     # cuda_library does not take the global --copt=-O3.
     copts = ["-O3"] + NO_CONTRACTION,
     deps = [
@@ -57,10 +66,17 @@ cc_test(
     name = "gpu_scorer_gpu_test",
     srcs = ["gpu_scorer_gpu_test.cc"],
     # The scorer reproduces libjxl on x86 AVX2; libjxl's own CPU result on
-    # aarch64 differs from it by up to ~2.4e-5 on small images.
+    # aarch64 differs from it on small images, by up to ~2.4e-5 in
+    # SSIMULACRA2 and ~1e-5 relative in butteraugli.
     local_defines = select({
-        "@platforms//cpu:aarch64": ["SSIMULACRA2_TOLERANCE=1e-4"],
-        "//conditions:default": ["SSIMULACRA2_TOLERANCE=1e-6"],
+        "@platforms//cpu:aarch64": [
+            "BUTTERAUGLI_RELATIVE_TOLERANCE=1e-5",
+            "SSIMULACRA2_TOLERANCE=1e-4",
+        ],
+        "//conditions:default": [
+            "BUTTERAUGLI_RELATIVE_TOLERANCE=1e-6",
+            "SSIMULACRA2_TOLERANCE=1e-6",
+        ],
     }),
     tags = ["gpu"],
     deps = [
@@ -89,7 +105,6 @@ nanobind_extension(
     visibility = ["//visibility:public"],
     deps = [
         "@libjxl//lib:jpegxl",
-        "@libjxl//lib:jpegxl_private",
         "@libjxl//lib:jpegxl_threads",
     ],
 )

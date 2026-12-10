@@ -97,7 +97,7 @@ class MetricContractTest(unittest.TestCase):
         scores = pygpumetrics.Scorer(img).score(img)
         self.assertEqual(scores.psnr, 99.0)
         self.assertEqual(scores.ssimulacra2, 100.0)
-        self.assertLess(pylibjxl.butteraugli(img, img), 0.05)
+        self.assertEqual(scores.butteraugli, 0.0)
 
     def test_scores_worsen_monotonically_with_distortion(self) -> None:
         original = _gradient(64, 64)
@@ -107,10 +107,7 @@ class MetricContractTest(unittest.TestCase):
         mild_scores = scorer.score(mild)
         severe_scores = scorer.score(severe)
         self.assertGreater(mild_scores.psnr, severe_scores.psnr)
-        self.assertLess(
-            pylibjxl.butteraugli(original, mild),
-            pylibjxl.butteraugli(original, severe),
-        )
+        self.assertLess(mild_scores.butteraugli, severe_scores.butteraugli)
         self.assertGreater(mild_scores.ssimulacra2, severe_scores.ssimulacra2)
 
     def test_scorer_rejects_images_of_other_dimensions(self) -> None:

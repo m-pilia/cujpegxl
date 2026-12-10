@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "lib/jxl/butteraugli/butteraugli.h"
 #include "lib/jxl/color_encoding_internal.h"
 #include "lib/jxl/image.h"
 #include "lib/jxl/image_bundle.h"
@@ -131,6 +132,35 @@ double libjxl_ssimulacra2(const Image& reference, const Image& distorted) {
     return std::move(msssim).value_().Score();
 }
 
+jxl::Image3F linear(const Image& image) {
+    auto planes{jxl::Image3F::Create(jpegxl::tools::NoMemoryManager(), image.width, image.height)};
+    EXPECT_TRUE(planes.ok());
+    jxl::Image3F linear{std::move(planes).value_()};
+    for (std::size_t c{0}; c < 3; ++c) {
+        for (std::uint32_t y{0}; y < image.height; ++y) {
+            for (std::uint32_t x{0}; x < image.width; ++x) {
+                const float v{image.at(x, y, c) / 255.0f};
+                linear.PlaneRow(c, y)[x] =
+                    v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+            }
+        }
+    }
+    return linear;
+}
+
+double libjxl_butteraugli(const Image& reference, const Image& distorted) {
+    jxl::ButteraugliParams params;
+    params.intensity_target = 255.0f;
+    auto comparator{jxl::ButteraugliComparator::Make(linear(reference), params)};
+    EXPECT_TRUE(comparator.ok());
+    auto diffmap{
+        jxl::ImageF::Create(jpegxl::tools::NoMemoryManager(), reference.width, reference.height)};
+    EXPECT_TRUE(diffmap.ok());
+    jxl::ImageF map{std::move(diffmap).value_()};
+    EXPECT_TRUE(std::move(comparator).value_()->Diffmap(linear(distorted), map));
+    return jxl::ButteraugliScoreFromDiffmap(map, &params);
+}
+
 TEST(Ssimulacra2TablesTest, RecursiveGaussianIsLibjxls) {
     const jxl::RecursiveGaussian expected{jxl::CreateRecursiveGaussian(1.5)};
     const RecursiveGaussian actual{recursive_gaussian(1.5)};
@@ -168,6 +198,7 @@ TEST(GpuScorerTest, IdenticalImagesScorePerfectly) {
     const Scores scores{scorer.score(image.rgb.data())};
     EXPECT_EQ(scores.psnr, 99.0);
     EXPECT_EQ(scores.ssimulacra2, 100.0);
+    EXPECT_EQ(scores.butteraugli, 0.0);
 }
 
 TEST(GpuScorerTest, PsnrIsExact) {
@@ -195,6 +226,29 @@ TEST(GpuScorerTest, Ssimulacra2MatchesLibjxl) {
                                        shifted(reference, 2), box_blurred(reference)}) {
             EXPECT_NEAR(scorer.score(distorted.rgb.data()).ssimulacra2,
                         libjxl_ssimulacra2(reference, distorted), TOLERANCE)
+                << width << "x" << height;
+        }
+    }
+}
+
+// Widths take each of libjxl's Separable5 paths (vectors only, a scalar tail,
+// SlowSeparable5); 17x9 and 9x30 have a subsampled level below the minimum
+// size, and 7x40 is below it.
+TEST(GpuScorerTest, ButteraugliMatchesLibjxl) {
+    constexpr double RELATIVE_TOLERANCE{BUTTERAUGLI_RELATIVE_TOLERANCE};
+    for (const auto [width, height] : {std::pair<std::uint32_t, std::uint32_t>{640, 360},
+                                       {333, 211},
+                                       {37, 23},
+                                       {17, 9},
+                                       {9, 30},
+                                       {7, 40}}) {
+        const Image reference{textured(width, height)};
+        GpuScorer scorer{reference.rgb.data(), width, height, 0};
+        for (const Image& distorted : {with_noise(reference, 2), with_noise(reference, 40),
+                                       shifted(reference, 2), box_blurred(reference)}) {
+            const double expected{libjxl_butteraugli(reference, distorted)};
+            EXPECT_NEAR(scorer.score(distorted.rgb.data()).butteraugli, expected,
+                        RELATIVE_TOLERANCE * expected)
                 << width << "x" << height;
         }
     }

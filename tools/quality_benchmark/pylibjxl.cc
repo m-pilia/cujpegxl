@@ -2,16 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // Testonly Python bindings over libjxl for the quality benchmark: JXL
-// encode/decode through the public C API, and butteraugli computed by the
-// reference libjxl implementation so the numbers match cjxl's distance
-// calibration.
+// encode/decode through the public C API.
 
 // Python.h must precede the standard headers.
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -21,33 +18,13 @@
 
 #include <jxl/decode.h>
 #include <jxl/encode.h>
-#include <jxl/memory_manager.h>
 #include <jxl/thread_parallel_runner.h>
 #include <jxl/types.h>
-
-#include "lib/jxl/butteraugli/butteraugli.h"
-#include "lib/jxl/image.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
 
 namespace {
-
-// libjxl's SDR intensity target for 8-bit sRGB. Matches the value the encoder
-// uses when computing butteraugli distance, so the scores here are on the same
-// scale as `cjxl -d` and cujpegxl's `--distance`.
-constexpr float kSdrIntensityTarget{255.0f};
-
-void* mm_alloc(void*, size_t size) {
-    return std::malloc(size);
-}
-void mm_free(void*, void* address) {
-    std::free(address);
-}
-
-JxlMemoryManager make_memory_manager() {
-    return JxlMemoryManager{nullptr, &mm_alloc, &mm_free};
-}
 
 struct Planes {
     std::uint32_t width{0};
@@ -62,34 +39,6 @@ using DecodedImage = nb::ndarray<nb::numpy, std::uint8_t, nb::shape<-1, -1, 3>>;
 Planes take_rgb(const RgbImage& image) {
     return Planes{static_cast<std::uint32_t>(image.shape(1)),
                   static_cast<std::uint32_t>(image.shape(0)), image.data()};
-}
-
-void check_same_size(const Planes& a, const Planes& b) {
-    if (a.width != b.width || a.height != b.height) {
-        throw std::invalid_argument("images must have the same dimensions");
-    }
-}
-
-jxl::Image3F linear_image3f_from_rgb(JxlMemoryManager* mm, const Planes& p) {
-    auto img_or = jxl::Image3F::Create(mm, p.width, p.height);
-    if (!img_or.ok()) {
-        throw std::runtime_error("Image3F::Create failed");
-    }
-    jxl::Image3F img = std::move(img_or).value_();
-    const auto srgb_eotf = [](float v) {
-        v /= 255.0f;
-        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
-    };
-    for (std::size_t c{0}; c < 3; ++c) {
-        for (std::uint32_t y{0}; y < p.height; ++y) {
-            float* row{img.PlaneRow(c, y)};
-            const std::uint8_t* src{p.rgb + (static_cast<std::size_t>(y) * p.width) * 3};
-            for (std::uint32_t x{0}; x < p.width; ++x) {
-                row[x] = srgb_eotf(src[x * 3 + c]);
-            }
-        }
-    }
-    return img;
 }
 
 nb::bytes encode_jxl(const RgbImage& rgb, float distance) {
@@ -227,36 +176,10 @@ DecodedImage decode_jxl(const nb::bytes& data) {
     return DecodedImage{pixel_data, {height, width, 3}, owner};
 }
 
-double butteraugli_score(const RgbImage& a, const RgbImage& b) {
-    const Planes pa{take_rgb(a)};
-    const Planes pb{take_rgb(b)};
-    check_same_size(pa, pb);
-    JxlMemoryManager mm{make_memory_manager()};
-    jxl::Image3F lin0{linear_image3f_from_rgb(&mm, pa)};
-    jxl::Image3F lin1{linear_image3f_from_rgb(&mm, pb)};
-    jxl::ButteraugliParams params;
-    params.intensity_target = kSdrIntensityTarget;
-    auto comp_or{jxl::ButteraugliComparator::Make(lin0, params)};
-    if (!comp_or.ok()) {
-        throw std::runtime_error("ButteraugliComparator::Make failed");
-    }
-    auto comp{std::move(comp_or).value_()};
-    auto diffmap_or{jxl::ImageF::Create(&mm, pa.width, pa.height)};
-    if (!diffmap_or.ok()) {
-        throw std::runtime_error("ImageF::Create failed");
-    }
-    jxl::ImageF diffmap{std::move(diffmap_or).value_()};
-    if (!comp->Diffmap(lin1, diffmap)) {
-        throw std::runtime_error("butteraugli Diffmap failed");
-    }
-    return jxl::ButteraugliScoreFromDiffmap(diffmap, &params);
-}
-
 }  // namespace
 
 NB_MODULE(pylibjxl, m) {
-    m.doc() = "libjxl encode/decode + butteraugli for the quality benchmark";
+    m.doc() = "libjxl encode/decode for the quality benchmark";
     m.def("encode", &encode_jxl, "rgb"_a, "distance"_a = 1.0f);
     m.def("decode", &decode_jxl, "data"_a);
-    m.def("butteraugli", &butteraugli_score, "reference"_a, "distorted"_a);
 }

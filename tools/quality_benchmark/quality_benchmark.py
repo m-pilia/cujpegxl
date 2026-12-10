@@ -24,8 +24,8 @@ With --jxl-dir the cujpegxl files are read from a directory of files encoded
 elsewhere (e.g. on another device), named as in tools/corpus/jxl_dir, instead of
 being encoded here.
 
-Encoding and the GPU metrics (ssimulacra2, PSNR) run in the main process;
-loading the frames, decoding and butteraugli run in --jobs worker processes.
+Encoding and the GPU metrics (butteraugli, ssimulacra2, PSNR) run in the main
+process; loading the frames and decoding run in --jobs worker processes.
 """
 
 from __future__ import annotations
@@ -183,12 +183,6 @@ class ImageJob:
     encoded: list[Encoded]
 
 
-@dataclass
-class Decoded:
-    rgb: np.ndarray
-    butteraugli: float
-
-
 def prepare_frame(source: pathlib.Path, rung: cp.Rung) -> tuple[bytes, np.ndarray]:
     """Return the NV12 frame of `source` at `rung` and its RGB reconstruction."""
     rgb = cp.load_rgb(source)
@@ -226,21 +220,18 @@ def encode_image(
     return ImageJob(source.name, rung.name, width, height, reference, encoded)
 
 
-def decode_image(job: ImageJob) -> list[Decoded]:
-    """Decode every encoding of `job` and score its butteraugli distance on the CPU."""
-    decoded = []
-    for e in job.encoded:
-        rgb = decode_jpeg(e.data) if e.codec == "nvjpeg" else pylibjxl.decode(e.data)
-        decoded.append(Decoded(rgb, pylibjxl.butteraugli(job.reference, rgb)))
-    return decoded
+def decode_image(job: ImageJob) -> list[np.ndarray]:
+    """Decode every encoding of `job`."""
+    return [decode_jpeg(e.data) if e.codec == "nvjpeg" else pylibjxl.decode(e.data)
+            for e in job.encoded]
 
 
-def score_image(job: ImageJob, decoded: list[Decoded], device: int) -> list[Row]:
+def score_image(job: ImageJob, decoded: list[np.ndarray], device: int) -> list[Row]:
     """Complete the rows of `job` with the GPU metrics of its `decoded` images."""
     scorer = pygpumetrics.Scorer(job.reference, device)
     rows = []
-    for e, d in zip(job.encoded, decoded, strict=True):
-        scores = scorer.score(d.rgb)
+    for e, rgb in zip(job.encoded, decoded, strict=True):
+        scores = scorer.score(rgb)
         rows.append(Row(
             image=job.image,
             resolution=job.resolution,
@@ -250,7 +241,7 @@ def score_image(job: ImageJob, decoded: list[Decoded], device: int) -> list[Row]
             bpp=bits_per_pixel(len(e.data), job.width, job.height),
             ratio=compression_ratio(len(e.data), job.width, job.height),
             psnr=scores.psnr,
-            butteraugli=d.butteraugli,
+            butteraugli=scores.butteraugli,
             ssimulacra2=scores.ssimulacra2,
         ))
     return rows
@@ -264,7 +255,7 @@ def bench_images(
     cached: dict[tuple[str, str, str, str], Row] | None,
     jobs: int,
 ) -> list[Row]:
-    """Encode and run the GPU metrics here; prepare, decode and run butteraugli in workers.
+    """Encode and run the GPU metrics here; prepare and decode in workers.
 
     The GPU codecs and metrics share this process's single CUDA context. The
     workers are spawned rather than forked, since a forked child cannot use the
@@ -404,8 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         "--jobs",
         type=int,
         default=os.cpu_count(),
-        help="Worker processes that load frames, decode and score butteraugli "
-        "(default: CPU count).",
+        help="Worker processes that load frames and decode (default: CPU count).",
     )
     args = parser.parse_args(argv)
 
