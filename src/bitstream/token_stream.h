@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <thread>
 #include <vector>
 
 namespace cujpegxl::bitstream {
@@ -70,7 +72,9 @@ std::size_t coded_stream_capacity_words(const TokenStream& stream);
 // `order` (stream indices), its k-th entry once `ready` exceeds k, so that the
 // streams can be released as they arrive in memory and in any order (written
 // before the `ready` store that releases them); claiming stops once `cancelled`
-// is set. Stream i is coded backwards into the word slot ending at
+// is set. A caller whose k-th stream is not released yet calls `await_release(k)`
+// until it is, so that the producer can release streams from the waiting caller
+// (yields by default). Stream i is coded backwards into the word slot ending at
 // `slot_words + slot_end[i]`, which holds coded_stream_capacity_words of it.
 struct StreamQueue {
     const TokenStream* streams{nullptr};
@@ -82,6 +86,7 @@ struct StreamQueue {
     std::atomic<std::size_t> next{0};
     std::atomic<std::size_t> ready{0};
     std::atomic<bool> cancelled{false};
+    std::function<void(std::size_t)> await_release{[](std::size_t) { std::this_thread::yield(); }};
 };
 
 // Codes streams claimed from `queue` until none are left, several at a time

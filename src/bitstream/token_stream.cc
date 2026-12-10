@@ -7,7 +7,6 @@
 #include <array>
 #include <cassert>
 #include <cstring>
-#include <thread>
 
 #include "ans.h"
 
@@ -17,9 +16,9 @@ namespace {
 constexpr std::size_t NO_STREAM{SIZE_MAX};
 
 // Streams coded in lockstep by one caller: enough independent state chains to
-// hide the latency of one rANS step. Set per platform in BUILD.bazel (measured
-// best at 2 on Zen+, 3 on the Orin's Cortex-A78AE).
-constexpr std::size_t LANES{CODER_LANES};
+// hide the latency of one rANS step (measured best on Zen+ and on the Orin's
+// Cortex-A78AE).
+constexpr std::size_t LANES{3};
 
 // 64-bit reciprocal precision of libjxl's PutSymbol (state bits + table bits).
 constexpr std::uint32_t RECIPROCAL_PRECISION{32 + ANS_LOG_TAB_SIZE};
@@ -34,7 +33,7 @@ struct BackWriter {
     std::uint32_t fill{0};
 
     void prepend(std::uint64_t bits, std::uint32_t n) {
-        assert(n <= 32 && (bits >> n) == 0);
+        assert(n < 64 && (bits >> n) == 0);
         if (fill + n > 64) {
             const std::uint32_t kept{fill + n - 64};
             --out;
@@ -76,7 +75,7 @@ std::size_t claim(StreamQueue& queue) {
         if (queue.cancelled.load(std::memory_order_acquire)) {
             return NO_STREAM;
         }
-        std::this_thread::yield();
+        queue.await_release(k);
     }
     return queue.order[k];
 }
@@ -99,61 +98,71 @@ void store(const Lane& lane, StreamQueue& queue) {
                     lane.out.acc, lane.out.fill};
 }
 
+// Steps the first N lanes `steps` times in lockstep, on a copy that does not
+// escape, so that their fields stay in registers instead of being stored back
+// on every token.
+template <std::size_t N, typename Step>
+void step_lanes(Lane* lanes, std::size_t steps, Step& step) {
+    std::array<Lane, N> local;
+    std::copy_n(lanes, N, local.begin());
+    for (std::size_t t{0}; t < steps; ++t) {
+        for (Lane& lane : local) {
+            step(lane);
+        }
+    }
+    std::copy_n(local.begin(), N, lanes);
+}
+
+// step_lanes of the first `active` lanes, 1 <= active <= N.
+template <std::size_t N, typename Step>
+void step_active(Lane* lanes, std::size_t active, std::size_t steps, Step& step) {
+    if constexpr (N > 1) {
+        if (active < N) {
+            step_active<N - 1>(lanes, active, steps, step);
+            return;
+        }
+    }
+    step_lanes<N>(lanes, steps, step);
+}
+
 template <typename Step, typename Finish>
 void run_lanes(StreamQueue& queue, Step step, Finish finish) {
+    // The lanes coding a stream are lanes[0, active); once the queue is
+    // exhausted, the remaining ones keep being stepped together.
     std::array<Lane, LANES> lanes{};
+    std::size_t active{0};
     const auto refill = [&](Lane& lane) {
-        for (;;) {
-            const std::size_t i{claim(queue)};
-            if (i == NO_STREAM) {
-                lane.stream = NO_STREAM;
-                return;
-            }
+        for (std::size_t i{claim(queue)}; i != NO_STREAM; i = claim(queue)) {
             start(lane, queue, i);
             if (lane.left != 0) {
-                return;
+                return true;
             }
             finish(lane);
         }
+        return false;
     };
-    for (Lane& lane : lanes) {
-        refill(lane);
+    while (active < LANES && refill(lanes[active])) {
+        ++active;
     }
-    for (;;) {
+    while (active != 0) {
         std::size_t steps{SIZE_MAX};
-        std::size_t active{0};
-        for (const Lane& lane : lanes) {
-            if (lane.stream != NO_STREAM) {
-                steps = std::min(steps, lane.left);
-                ++active;
-            }
+        for (std::size_t j{0}; j < active; ++j) {
+            steps = std::min(steps, lanes[j].left);
         }
-        if (active == 0) {
-            return;
+        step_active<LANES>(lanes.data(), active, steps, step);
+        for (std::size_t j{0}; j < active; ++j) {
+            lanes[j].left -= steps;
         }
-        if (active == LANES) {
-            for (std::size_t t{0}; t < steps; ++t) {
-                for (Lane& lane : lanes) {
-                    step(lane);
-                }
+        for (std::size_t j{0}; j < active;) {
+            if (lanes[j].left != 0) {
+                ++j;
+                continue;
             }
-            for (Lane& lane : lanes) {
-                lane.left -= steps;
-            }
-        } else {
-            // The queue is exhausted: drain the remaining lanes.
-            for (Lane& lane : lanes) {
-                if (lane.stream != NO_STREAM) {
-                    for (; lane.left > 0; --lane.left) {
-                        step(lane);
-                    }
-                }
-            }
-        }
-        for (Lane& lane : lanes) {
-            if (lane.stream != NO_STREAM && lane.left == 0) {
-                finish(lane);
-                refill(lane);
+            finish(lanes[j]);
+            if (refill(lanes[j])) {
+                ++j;
+            } else {
+                lanes[j] = lanes[--active];
             }
         }
     }
@@ -191,16 +200,21 @@ void code_token_streams(const TokenCode& code, StreamQueue& queue) {
         [ans, reverse_map](Lane& lane) {
             --lane.entry;
             const AnsEntryCode c{ans[*lane.entry]};
-            if (c.raw_bits != 0) {
-                lane.raw_pos -= c.raw_bits;
-                lane.out.prepend(read_raw(lane.raw, lane.raw_pos, c.raw_bits), c.raw_bits);
-            }
             // libjxl PutSymbol. A single-symbol histogram (freq ANS_TAB_SIZE,
             // identity slot map) leaves the state unchanged.
             std::uint32_t x{lane.state};
             const bool renormalize{(x >> (32 - ANS_LOG_TAB_SIZE)) >= c.freq};
-            lane.out.prepend(renormalize ? (x & 0xffff) : 0, renormalize ? 16 : 0);
-            x = renormalize ? x >> 16 : x;
+            const std::uint32_t shift{renormalize ? 16u : 0u};
+            const std::uint64_t low{renormalize ? (x & 0xffff) : 0u};
+            // The renormalization bits precede the raw bits in the stream.
+            if (c.raw_bits != 0) {
+                lane.raw_pos -= c.raw_bits;
+                const std::uint64_t raw{read_raw(lane.raw, lane.raw_pos, c.raw_bits)};
+                lane.out.prepend((raw << shift) | low, c.raw_bits + shift);
+            } else {
+                lane.out.prepend(low, shift);
+            }
+            x >>= shift;
             const auto v{static_cast<std::uint32_t>((x * c.reciprocal) >> RECIPROCAL_PRECISION)};
             lane.state = (v << ANS_LOG_TAB_SIZE) + reverse_map[c.slot + x - v * c.freq];
         },

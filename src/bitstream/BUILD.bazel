@@ -38,11 +38,6 @@ cc_library(
         "token_stream.h",
     ],
     copts = RUNTIME_COPTS,
-    local_defines = select({
-        "//platforms:is_jetson_jp62": ["CODER_LANES=3"],
-        "//platforms:is_jetson_jp72": ["CODER_LANES=3"],
-        "//conditions:default": ["CODER_LANES=2"],
-    }),
     deps = [
         "//src:ac_clustering",
         "//src:ac_context",

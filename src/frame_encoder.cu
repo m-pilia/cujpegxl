@@ -491,7 +491,7 @@ struct FrameEncoder::State {
     bool await_copies(const Slot& slot, std::uint64_t frame);
     void drive();
     EncodeResult code_frame(Slot& slot, std::uint64_t frame);
-    bool release_batches(Slot& slot, bitstream::StreamQueue& queue);
+    bool release_batches(Slot& slot, bitstream::StreamQueue& queue, std::size_t& released);
 
     const int device;
     const GpuArch arch;
@@ -719,37 +719,35 @@ bool FrameEncoder::State::await_copies(const Slot& slot, std::uint64_t frame) {
     return slot.copies_issued;
 }
 
-// Releases the AC groups to `queue` batch by batch as their copies land, each
-// time all the batches landed so far, longest groups first. False on a CUDA
-// error.
-bool FrameEncoder::State::release_batches(Slot& slot, bitstream::StreamQueue& queue) {
+// Waits for the first of the AC batches not yet released (`released` of them
+// are) to land, then releases the AC groups of all the batches landed by then
+// to `queue`, longest groups first. False on a CUDA error.
+bool FrameEncoder::State::release_batches(Slot& slot, bitstream::StreamQueue& queue,
+                                          std::size_t& released) {
     const std::size_t num_ac{queue.num_streams};
-    std::size_t landed{0};
-    while (landed < AC_BATCHES) {
-        if (cudaEventSynchronize(slot.batch_copied[landed]) != cudaSuccess) {
+    if (cudaEventSynchronize(slot.batch_copied[released]) != cudaSuccess) {
+        return false;
+    }
+    ++released;
+    for (cudaError_t status{}; released < AC_BATCHES; ++released) {
+        status = cudaEventQuery(slot.batch_copied[released]);
+        if (status == cudaErrorNotReady) {
+            break;
+        }
+        if (status != cudaSuccess) {
             return false;
         }
-        ++landed;
-        for (cudaError_t status{}; landed < AC_BATCHES; ++landed) {
-            status = cudaEventQuery(slot.batch_copied[landed]);
-            if (status == cudaErrorNotReady) {
-                break;
-            }
-            if (status != cudaSuccess) {
-                return false;
-            }
-        }
-        const std::size_t begin{queue.ready.load(std::memory_order_relaxed)};
-        const std::size_t end{batch_begin(num_ac, landed)};
-        std::iota(order.begin() + static_cast<std::ptrdiff_t>(begin),
-                  order.begin() + static_cast<std::ptrdiff_t>(end), begin);
-        std::stable_sort(order.begin() + static_cast<std::ptrdiff_t>(begin),
-                         order.begin() + static_cast<std::ptrdiff_t>(end),
-                         [&](std::size_t a, std::size_t b) {
-                             return streams[a].num_tokens > streams[b].num_tokens;
-                         });
-        queue.ready.store(end, std::memory_order_release);
     }
+    const std::size_t begin{queue.ready.load(std::memory_order_relaxed)};
+    const std::size_t end{batch_begin(num_ac, released)};
+    std::iota(order.begin() + static_cast<std::ptrdiff_t>(begin),
+              order.begin() + static_cast<std::ptrdiff_t>(end), begin);
+    std::stable_sort(order.begin() + static_cast<std::ptrdiff_t>(begin),
+                     order.begin() + static_cast<std::ptrdiff_t>(end),
+                     [&](std::size_t a, std::size_t b) {
+                         return streams[a].num_tokens > streams[b].num_tokens;
+                     });
+    queue.ready.store(end, std::memory_order_release);
     return true;
 }
 
@@ -797,6 +795,22 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
     queue.slot_words = slot_words.data();
     queue.slot_end = slot_end.data();
     queue.coded = coded.data();
+    // A coder waiting for its stream, on any pool thread, releases the batches
+    // landed by then, after blocking until the next one lands; the others yield
+    // meanwhile.
+    std::mutex release_mutex;
+    std::size_t released{0};
+    queue.await_release = [&](std::size_t k) {
+        const std::unique_lock<std::mutex> lock{release_mutex, std::try_to_lock};
+        if (!lock.owns_lock()) {
+            std::this_thread::yield();
+            return;
+        }
+        if (queue.ready.load(std::memory_order_acquire) <= k &&
+            (cudaSetDevice(device) != cudaSuccess || !release_batches(slot, queue, released))) {
+            queue.cancelled.store(true, std::memory_order_release);
+        }
+    };
 
     std::atomic<std::size_t> next_table{0};
     std::atomic<std::size_t> tables_done{0};
@@ -819,10 +833,9 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
     const std::size_t num_threads{pool.size()};
 
     // All threads build the context map, the longest job, first, the
-    // coefficient orders and the clusters' ANS tables, then thread 0 completes the AcGlobal and
-    // releases the batches as their copies land, longest groups first, and fetches the DcGroups
-    // while the others code; once all are done it lays out the file, and every thread places a
-    // share of the AC groups.
+    // coefficient orders and the clusters' ANS tables, then thread 0 completes the AcGlobal; all
+    // threads code the AC groups as their batches land, then thread 0 fetches the DcGroups; once
+    // all are done it lays out the file, and every thread places a share of the AC groups.
     pool.run([&](std::size_t t) {
         for (std::size_t c{next_table.fetch_add(1, std::memory_order_relaxed)};
              c < tables.num_clusters() + 2;
@@ -841,18 +854,15 @@ EncodeResult FrameEncoder::State::code_frame(Slot& slot, std::uint64_t frame) {
                 std::this_thread::yield();
             }
             ac_global = tables.finish();
-            code_ready.store(true, std::memory_order_release);
-            bool copies_ok{await_copies(slot, frame)};
-            if (copies_ok) {
+            if (await_copies(slot, frame)) {
                 for (std::size_t g{0}; g < num_ac; ++g) {
                     streams[g].entries = slot.entries.data() + token_offset[g];
                     streams[g].raw = slot.raw.data() + raw_offset[g];
                 }
-                copies_ok = release_batches(slot, queue);
-            }
-            if (!copies_ok) {
+            } else {
                 queue.cancelled.store(true, std::memory_order_release);
             }
+            code_ready.store(true, std::memory_order_release);
         } else {
             while (!code_ready.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
