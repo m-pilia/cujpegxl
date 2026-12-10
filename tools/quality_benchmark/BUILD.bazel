@@ -3,7 +3,8 @@
 
 load("@cujpegxl_pip//:requirements.bzl", "requirement")
 load("@nanobind_bazel//:build_defs.bzl", "nanobind_extension")
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_cuda//cuda:defs.bzl", "cuda_library")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -27,13 +28,66 @@ cc_library(
     ],
 )
 
+# libjxl's results are reproduced operation by operation, so no multiply-add
+# may be fused beyond the explicit ones.
+NO_CONTRACTION = ["-ffp-contract=off"]
+
+cc_library(
+    name = "ssimulacra2_tables",
+    testonly = True,
+    srcs = ["ssimulacra2_tables.cc"],
+    hdrs = ["ssimulacra2_tables.h"],
+    copts = NO_CONTRACTION,
+)
+
+cuda_library(
+    name = "gpu_scorer",
+    testonly = True,
+    srcs = ["gpu_scorer.cu"],
+    hdrs = ["gpu_scorer.h"],
+    # cuda_library does not take the global --copt=-O3.
+    copts = ["-O3"] + NO_CONTRACTION,
+    deps = [
+        ":ssimulacra2_tables",
+        "//toolchains/cuda:archs_check",
+    ],
+)
+
+cc_test(
+    name = "gpu_scorer_gpu_test",
+    srcs = ["gpu_scorer_gpu_test.cc"],
+    # The scorer reproduces libjxl on x86 AVX2; libjxl's own CPU result on
+    # aarch64 differs from it by up to ~2.4e-5 on small images.
+    local_defines = select({
+        "@platforms//cpu:aarch64": ["SSIMULACRA2_TOLERANCE=1e-4"],
+        "//conditions:default": ["SSIMULACRA2_TOLERANCE=1e-6"],
+    }),
+    tags = ["gpu"],
+    deps = [
+        ":gpu_scorer",
+        ":ssimulacra2",
+        ":ssimulacra2_tables",
+        "@googletest//:gtest_main",
+        "@libjxl//lib:jpegxl",
+        "@libjxl//lib:jpegxl_private",
+    ],
+)
+
+nanobind_extension(
+    name = "pygpumetrics",
+    testonly = True,
+    srcs = ["pygpumetrics.cc"],
+    tags = ["gpu"],
+    visibility = ["//visibility:public"],
+    deps = [":gpu_scorer"],
+)
+
 nanobind_extension(
     name = "pylibjxl",
     testonly = True,
     srcs = ["pylibjxl.cc"],
     visibility = ["//visibility:public"],
     deps = [
-        ":ssimulacra2",
         "@libjxl//lib:jpegxl",
         "@libjxl//lib:jpegxl_private",
         "@libjxl//lib:jpegxl_threads",
@@ -63,6 +117,7 @@ py_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":pygpumetrics",
         ":pylibjxl",
         ":pynvjpeg",
         "//python:cujpegxl",
@@ -102,6 +157,7 @@ py_test(
         "../../python",
     ],
     tags = [
+        "gpu",
         # Transitively imports the cujpegxl extension
         "no-sanitizers",
     ],

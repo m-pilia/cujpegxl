@@ -1,0 +1,655 @@
+// Copyright (c) 2026 Martino Pilia
+// SPDX-License-Identifier: BSD-3-Clause
+
+// SSIMULACRA2 follows libjxl 0.11.2's tools/ssimulacra2.cc, gauss_blur.cc and
+// enc_xyb.cc operation by operation, in the same types. The target is built
+// without floating-point contraction, and fmaf stands exactly where libjxl's
+// Highway code, dispatched to AVX2, uses MulAdd, NegMulAdd or NegMulSub.
+
+#include "gpu_scorer.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+#include <cuda_runtime.h>
+
+namespace cujpegxl::tools {
+namespace {
+
+constexpr std::size_t NUM_SCALES{6};
+constexpr std::uint32_t MIN_SCALE_SIZE{8};
+constexpr double SIGMA{1.5};
+constexpr float C2{0.0009f};
+constexpr double PSNR_OF_IDENTICAL{99.0};
+
+constexpr std::uint32_t THREADS{256};
+constexpr std::uint32_t PSNR_BLOCKS{1024};
+constexpr std::uint32_t SUM_BLOCKS{128};
+// Per channel: SSIM error, artifact and detail lost, each as sum and sum of
+// fourth powers.
+constexpr std::size_t SUMS{6};
+constexpr std::size_t PARTIALS_PER_SCALE{3 * SUM_BLOCKS * SUMS};
+
+constexpr std::int32_t WARP{32};
+constexpr std::uint32_t ROW_WARPS{2};
+// Input columns held per row by the row blur: two chunks of WARP columns.
+constexpr std::int32_t ROW_WINDOW{2 * WARP};
+
+constexpr float M02{0.078f};
+constexpr float M00{0.30f};
+constexpr float M01{1.0f - M02 - M00};
+constexpr float M12{0.078f};
+constexpr float M10{0.23f};
+constexpr float M11{1.0f - M12 - M10};
+constexpr float M20{0.24342268924547819f};
+constexpr float M21{0.20476744424496821f};
+constexpr float M22{1.0f - M20 - M21};
+constexpr float OPSIN_BIAS{0.0037930732552754493f};
+
+constexpr std::array<double, 108> WEIGHTS{0.0,
+                                          0.0007376606707406586,
+                                          0.0,
+                                          0.0,
+                                          0.0007793481682867309,
+                                          0.0,
+                                          0.0,
+                                          0.0004371155730107379,
+                                          0.0,
+                                          1.1041726426657346,
+                                          0.00066284834129271,
+                                          0.00015231632783718752,
+                                          0.0,
+                                          0.0016406437456599754,
+                                          0.0,
+                                          1.8422455520539298,
+                                          11.441172603757666,
+                                          0.0,
+                                          0.0007989109436015163,
+                                          0.000176816438078653,
+                                          0.0,
+                                          1.8787594979546387,
+                                          10.94906990605142,
+                                          0.0,
+                                          0.0007289346991508072,
+                                          0.9677937080626833,
+                                          0.0,
+                                          0.00014003424285435884,
+                                          0.9981766977854967,
+                                          0.00031949755934435053,
+                                          0.0004550992113792063,
+                                          0.0,
+                                          0.0,
+                                          0.0013648766163243398,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          7.466890328078848,
+                                          0.0,
+                                          17.445833984131262,
+                                          0.0006235601634041466,
+                                          0.0,
+                                          0.0,
+                                          6.683678146179332,
+                                          0.00037724407979611296,
+                                          1.027889937768264,
+                                          225.20515300849274,
+                                          0.0,
+                                          0.0,
+                                          19.213238186143016,
+                                          0.0011401524586618361,
+                                          0.001237755635509985,
+                                          176.39317598450694,
+                                          0.0,
+                                          0.0,
+                                          24.43300999870476,
+                                          0.28520802612117757,
+                                          0.0004485436923833408,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          34.77906344483772,
+                                          44.835625328877896,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0008680556573291698,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0005313191874358747,
+                                          0.0,
+                                          0.00016533814161379112,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0004179171803251336,
+                                          0.0017290828234722833,
+                                          0.0,
+                                          0.0020827005846636437,
+                                          0.0,
+                                          0.0,
+                                          8.826982764996862,
+                                          23.19243343998926,
+                                          0.0,
+                                          95.1080498811086,
+                                          0.9863978034400682,
+                                          0.9834382792465353,
+                                          0.0012286405048278493,
+                                          171.2667255897307,
+                                          0.9807858872435379,
+                                          0.0,
+                                          0.0,
+                                          0.0,
+                                          0.0005130064588990679,
+                                          0.0,
+                                          0.00010854057858411537};
+
+void check(cudaError_t error, const char* what) {
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string{what} + " failed: " + cudaGetErrorString(error));
+    }
+}
+
+template <typename T>
+DevicePtr<T> allocate(std::size_t count) {
+    void* device{nullptr};
+    check(cudaMalloc(&device, count * sizeof(T)), "cudaMalloc");
+    return DevicePtr<T>{static_cast<T*>(device)};
+}
+
+std::uint32_t blocks(std::size_t threads) {
+    return static_cast<std::uint32_t>((threads + THREADS - 1) / THREADS);
+}
+
+__device__ std::size_t thread_index() {
+    return static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+}
+
+__global__ void __launch_bounds__(THREADS)
+    srgb_to_linear(const std::uint8_t* __restrict__ rgb, const float* __restrict__ table,
+                   std::size_t pixels, float* __restrict__ linear) {
+    static_assert(THREADS == 256, "one table entry per thread");
+    __shared__ float shared_table[256];
+    shared_table[threadIdx.x] = table[threadIdx.x];
+    __syncthreads();
+    const std::size_t i{thread_index()};
+    if (i < 3 * pixels) {
+        linear[(i % 3) * pixels + i / 3] = shared_table[rgb[i]];
+    }
+}
+
+__global__ void downsample(const float* __restrict__ in, std::uint32_t in_width,
+                           std::uint32_t in_height, float* __restrict__ out,
+                           std::uint32_t out_width, std::uint32_t out_height) {
+    const std::size_t out_pixels{static_cast<std::size_t>(out_width) * out_height};
+    const std::size_t i{thread_index()};
+    if (i >= 3 * out_pixels) {
+        return;
+    }
+    const float* plane{in + i / out_pixels * in_width * in_height};
+    const std::uint32_t oy{static_cast<std::uint32_t>(i % out_pixels / out_width)};
+    const std::uint32_t ox{static_cast<std::uint32_t>(i % out_pixels % out_width)};
+    float sum{0.0f};
+    for (std::uint32_t iy{0}; iy < 2; ++iy) {
+        for (std::uint32_t ix{0}; ix < 2; ++ix) {
+            const std::uint32_t x{std::min(ox * 2 + ix, in_width - 1)};
+            const std::uint32_t y{std::min(oy * 2 + iy, in_height - 1)};
+            sum += plane[static_cast<std::size_t>(y) * in_width + x];
+        }
+    }
+    out[i] = sum * 0.25f;
+}
+
+// libjxl's CubeRootAndAdd for x >= 0.
+__device__ float cube_root_and_add(float x, float add) {
+    constexpr std::int32_t EXP_BIAS{0x54800000};
+    constexpr std::int32_t EXP_MUL{0x002AAAAA};
+    constexpr float ONE_THIRD{1.0f / 3};
+    constexpr float FOUR_THIRDS{4.0f / 3};
+    const float x_third{ONE_THIRD * x};
+    const std::int32_t bits{__float_as_int(x)};
+    float r{__int_as_float(bits == 0 ? 0 : EXP_BIAS - (bits >> 23) * EXP_MUL)};
+    for (std::int32_t i{0}; i < 3; ++i) {
+        const float r2{r * r};
+        r = fmaf(-x_third, r2 * r2, FOUR_THIRDS * r);
+    }
+    float r2{r * r};
+    r = fmaf(ONE_THIRD, fmaf(-x, r2 * r2, r), r);
+    r2 = r * r;
+    return fmaf(r2, x, add);
+}
+
+__device__ float absorb(float m0, float m1, float m2, float r, float g, float b,
+                        float neg_bias_cbrt) {
+    const float mixed{fmaf(m0, r, fmaf(m1, g, fmaf(m2, b, OPSIN_BIAS)))};
+    return cube_root_and_add(fmaxf(mixed, 0.0f), neg_bias_cbrt);
+}
+
+__global__ void linear_to_positive_xyb(const float* __restrict__ linear, std::size_t pixels,
+                                       float neg_bias_cbrt, float* __restrict__ xyb) {
+    const std::size_t i{thread_index()};
+    if (i >= pixels) {
+        return;
+    }
+    const float r{linear[i]};
+    const float g{linear[pixels + i]};
+    const float b{linear[2 * pixels + i]};
+    const float mixed0{absorb(M00, M01, M02, r, g, b, neg_bias_cbrt)};
+    const float mixed1{absorb(M10, M11, M12, r, g, b, neg_bias_cbrt)};
+    const float mixed2{absorb(M20, M21, M22, r, g, b, neg_bias_cbrt)};
+    const float x{0.5f * (mixed0 - mixed1)};
+    const float y{0.5f * (mixed0 + mixed1)};
+    xyb[i] = x * 14.0f + 0.42f;
+    xyb[pixels + i] = y + 0.01f;
+    xyb[2 * pixels + i] = (mixed2 - y) + 0.55f;
+}
+
+struct Plain {
+    const float* a;
+    __device__ float operator()(std::size_t i) const { return a[i]; }
+};
+
+struct Product {
+    const float* a;
+    const float* b;
+    __device__ float operator()(std::size_t i) const { return a[i] * b[i]; }
+};
+
+// libjxl's FastGaussian1D on every row: a scalar start up to the first
+// 4-aligned output after the radius, 4-output steps, and a scalar tail. Each
+// warp handles WARP rows, one per lane, and stages their inputs and outputs in
+// shared memory so that global loads and stores stay coalesced.
+template <typename Source>
+__global__ void __launch_bounds__(ROW_WARPS* WARP)
+    blur_rows(Source source, std::int32_t width, std::uint32_t rows, RecursiveGaussian g,
+              float* __restrict__ out) {
+    __shared__ float inputs[ROW_WARPS][WARP][ROW_WINDOW + 1];
+    __shared__ float outputs[ROW_WARPS][WARP][WARP + 1];
+    const std::int32_t lane{static_cast<std::int32_t>(threadIdx.x % WARP)};
+    const std::uint32_t warp{threadIdx.x / WARP};
+    const std::uint32_t first_row{(blockIdx.x * ROW_WARPS + warp) * WARP};
+    if (first_row >= rows) {
+        return;
+    }
+    float (&window)[WARP][ROW_WINDOW + 1]{inputs[warp]};
+    float (&staged)[WARP][WARP + 1]{outputs[warp]};
+    const auto row_start = [&](std::uint32_t r) {
+        return static_cast<std::size_t>(first_row + r) * width;
+    };
+    const auto row_exists = [&](std::uint32_t r) { return first_row + r < rows; };
+
+    std::int32_t loaded_end{0};
+    const auto load_through = [&](std::int32_t column) {
+        while (column >= loaded_end && loaded_end < width) {
+            __syncwarp();
+            const std::int32_t x{loaded_end + lane};
+            for (std::uint32_t r{0}; r < WARP; ++r) {
+                window[r][x % ROW_WINDOW] =
+                    row_exists(r) && x < width ? source(row_start(r) + x) : 0.0f;
+            }
+            __syncwarp();
+            loaded_end += WARP;
+        }
+    };
+    const auto at = [&](std::int32_t x) { return window[lane][x % ROW_WINDOW]; };
+
+    const auto emit = [&](std::int32_t n, float value) {
+        staged[lane][n % WARP] = value;
+        if (n % WARP == WARP - 1 || n == width - 1) {
+            __syncwarp();
+            const std::int32_t x{n - n % WARP + lane};
+            for (std::uint32_t r{0}; r < WARP; ++r) {
+                if (row_exists(r) && x <= n) {
+                    out[row_start(r) + x] = staged[r][lane];
+                }
+            }
+            __syncwarp();
+        }
+    };
+
+    const std::int32_t radius{g.radius};
+    float prev[3]{};
+    float prev2[3]{};
+    const auto step = [&](std::int32_t n) {
+        const std::int32_t left{n - radius - 1};
+        const std::int32_t right{n + radius - 1};
+        load_through(right);
+        const float sum{(left >= 0 ? at(left) : 0.0f) + (right < width ? at(right) : 0.0f)};
+        for (std::size_t k{0}; k < 3; ++k) {
+            float value{sum * g.mul_in[4 * k]};
+            value = fmaf(g.mul_prev2[4 * k], prev2[k], value);
+            prev2[k] = prev[k];
+            value = fmaf(g.mul_prev[4 * k], prev[k], value);
+            prev[k] = value;
+        }
+        return prev[0] + (prev[1] + prev[2]);
+    };
+
+    std::int32_t n{1 - radius};
+    const std::int32_t first_aligned{(radius + 1 + 3) / 4 * 4};
+    for (; n < std::min(first_aligned, width); ++n) {
+        const float value{step(n)};
+        if (n >= 0) {
+            emit(n, value);
+        }
+    }
+    for (; n < width - radius + 1 - 3; n += 4) {
+        load_through(n + radius + 2);
+        float sums[4]{};
+        for (std::int32_t j{0}; j < 4; ++j) {
+            sums[j] = at(n - radius - 1 + j) + at(n + radius - 1 + j);
+        }
+        float lanes[3][4]{};
+        for (std::size_t k{0}; k < 3; ++k) {
+            for (std::size_t l{0}; l < 4; ++l) {
+                // libjxl adds the later inputs with the lane-shifted mul_in;
+                // the shifted-in zeros contribute nothing.
+                float value{sums[0] * g.mul_in[4 * k + l]};
+                for (std::size_t j{1}; j <= l; ++j) {
+                    value = fmaf(g.mul_in[4 * k + l - j], sums[j], value);
+                }
+                value = fmaf(g.mul_prev2[4 * k + l], prev2[k], value);
+                value = fmaf(g.mul_prev[4 * k + l], prev[k], value);
+                lanes[k][l] = value;
+            }
+            prev2[k] = lanes[k][2];
+            prev[k] = lanes[k][3];
+        }
+        for (std::size_t l{0}; l < 4; ++l) {
+            emit(n + static_cast<std::int32_t>(l), lanes[0][l] + (lanes[1][l] + lanes[2][l]));
+        }
+    }
+    for (; n < width; ++n) {
+        emit(n, step(n));
+    }
+}
+
+// libjxl's FastGaussianVertical, one thread per column of the three planes.
+__global__ void blur_columns(const float* __restrict__ in, std::uint32_t width, std::int32_t height,
+                             RecursiveGaussian g, float* __restrict__ out) {
+    const std::size_t column{thread_index()};
+    if (column >= 3 * static_cast<std::size_t>(width)) {
+        return;
+    }
+    const std::size_t base{column / width * width * height + column % width};
+    const auto at = [&](std::int32_t y) { return in[base + static_cast<std::size_t>(y) * width]; };
+    const std::int32_t radius{g.radius};
+    float prev[3]{};
+    float prev2[3]{};
+    for (std::int32_t n{1 - radius}; n < height; ++n) {
+        const std::int32_t top{n - radius - 1};
+        const std::int32_t bottom{n + radius - 1};
+        const float sum{(top >= 0 ? at(top) : 0.0f) + (bottom < height ? at(bottom) : 0.0f)};
+        for (std::size_t k{0}; k < 3; ++k) {
+            const float value{fmaf(g.n2[k], sum, fmaf(-g.d1[k], prev[k], -prev2[k]))};
+            prev2[k] = prev[k];
+            prev[k] = value;
+        }
+        if (n >= 0) {
+            out[base + static_cast<std::size_t>(n) * width] = prev[0] + (prev[1] + prev[2]);
+        }
+    }
+}
+
+__device__ double quartic(double x) {
+    x *= x;
+    x *= x;
+    return x;
+}
+
+// libjxl's SSIMMap and EdgeDiffMap sums for channel blockIdx.y, one partial
+// per block.
+__global__ void __launch_bounds__(THREADS)
+    error_sums(const float* __restrict__ reference_xyb, const float* __restrict__ reference_mu,
+               const float* __restrict__ reference_sigma_sq, const float* __restrict__ xyb,
+               const float* __restrict__ mu, const float* __restrict__ sigma_sq,
+               const float* __restrict__ sigma_cross, std::size_t pixels,
+               double* __restrict__ partials) {
+    __shared__ double shared[SUMS][THREADS];
+    double sums[SUMS]{};
+    for (std::size_t i{thread_index()}; i < pixels;
+         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const std::size_t j{blockIdx.y * pixels + i};
+        const float mu1{reference_mu[j]};
+        const float mu2{mu[j]};
+        const float mu11{mu1 * mu1};
+        const float mu22{mu2 * mu2};
+        const float mu12{mu1 * mu2};
+        const float num_m{static_cast<float>(1.0 - (mu1 - mu2) * (mu1 - mu2))};
+        const float num_s{2.0f * (sigma_cross[j] - mu12) + C2};
+        const float denom_s{(reference_sigma_sq[j] - mu11) + (sigma_sq[j] - mu22) + C2};
+        const double ssim{std::max(1.0 - (num_m * num_s / denom_s), 0.0)};
+        const double edge{(1.0 + fabsf(xyb[j] - mu2)) / (1.0 + fabsf(reference_xyb[j] - mu1)) -
+                          1.0};
+        const double artifact{std::max(edge, 0.0)};
+        const double detail_lost{std::max(-edge, 0.0)};
+        sums[0] += ssim;
+        sums[1] += quartic(ssim);
+        sums[2] += artifact;
+        sums[3] += quartic(artifact);
+        sums[4] += detail_lost;
+        sums[5] += quartic(detail_lost);
+    }
+    for (std::size_t k{0}; k < SUMS; ++k) {
+        shared[k][threadIdx.x] = sums[k];
+    }
+    __syncthreads();
+    for (std::uint32_t stride{THREADS / 2}; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) {
+            for (std::size_t k{0}; k < SUMS; ++k) {
+                shared[k][threadIdx.x] += shared[k][threadIdx.x + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        for (std::size_t k{0}; k < SUMS; ++k) {
+            partials[(blockIdx.y * SUM_BLOCKS + blockIdx.x) * SUMS + k] = shared[k][0];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS)
+    squared_error(const std::uint8_t* __restrict__ a, const std::uint8_t* __restrict__ b,
+                  std::size_t count, unsigned long long* __restrict__ total) {
+    unsigned long long sum{0};
+    for (std::size_t i{thread_index()}; i < count;
+         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        const std::int32_t difference{a[i] - b[i]};
+        sum += static_cast<unsigned long long>(difference * difference);
+    }
+    for (std::int32_t offset{WARP / 2}; offset > 0; offset /= 2) {
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (threadIdx.x % WARP == 0) {
+        atomicAdd(total, sum);
+    }
+}
+
+double psnr(unsigned long long squared_error, std::size_t samples) {
+    if (squared_error == 0) {
+        return PSNR_OF_IDENTICAL;
+    }
+    const double mse{static_cast<double>(squared_error) / static_cast<double>(samples)};
+    return 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
+// libjxl's per-scale averages and Msssim::Score. With fewer than NUM_SCALES
+// scales, libjxl walks the weights as if the missing scales did not exist.
+double ssimulacra2(const std::vector<double>& partials, const std::vector<std::size_t>& pixels) {
+    std::vector<std::array<double, 6>> ssim(pixels.size());
+    std::vector<std::array<double, 12>> edge(pixels.size());
+    for (std::size_t scale{0}; scale < pixels.size(); ++scale) {
+        const double one_per_pixels{1.0 / pixels[scale]};
+        for (std::size_t c{0}; c < 3; ++c) {
+            std::array<double, SUMS> sums{};
+            for (std::size_t block{0}; block < SUM_BLOCKS; ++block) {
+                for (std::size_t k{0}; k < SUMS; ++k) {
+                    sums[k] +=
+                        partials[scale * PARTIALS_PER_SCALE + (c * SUM_BLOCKS + block) * SUMS + k];
+                }
+            }
+            const auto norm4 = [&](double sum) {
+                return std::sqrt(std::sqrt(one_per_pixels * sum));
+            };
+            ssim[scale][c * 2] = one_per_pixels * sums[0];
+            ssim[scale][c * 2 + 1] = norm4(sums[1]);
+            edge[scale][c * 4] = one_per_pixels * sums[2];
+            edge[scale][c * 4 + 1] = norm4(sums[3]);
+            edge[scale][c * 4 + 2] = one_per_pixels * sums[4];
+            edge[scale][c * 4 + 3] = norm4(sums[5]);
+        }
+    }
+    double score{0.0};
+    std::size_t i{0};
+    for (std::size_t c{0}; c < 3; ++c) {
+        for (std::size_t scale{0}; scale < pixels.size(); ++scale) {
+            for (std::size_t n{0}; n < 2; ++n) {
+                score += WEIGHTS[i] * std::abs(ssim[scale][c * 2 + n]);
+                score += WEIGHTS[i + 1] * std::abs(edge[scale][c * 4 + n]);
+                score += WEIGHTS[i + 2] * std::abs(edge[scale][c * 4 + n + 2]);
+                i += 3;
+            }
+        }
+    }
+    score = score * 0.9562382616834844;
+    score = 2.326765642916932 * score - 0.020884521182843837 * score * score +
+            6.248496625763138e-05 * score * score * score;
+    return score > 0 ? 100.0 - 10.0 * std::pow(score, 0.6276336467831387) : 100.0;
+}
+
+}  // namespace
+
+void CudaFree::operator()(void* device) const {
+    cudaFree(device);
+}
+
+GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::uint32_t height,
+                     int device)
+    : device_{device}, size_{width, height}, gaussian_{recursive_gaussian(SIGMA)} {
+    assert(width > 0 && height > 0);
+    // The row blur's window must hold the 2 * radius + 4 columns of one step.
+    assert(2 * gaussian_.radius + 4 <= WARP);
+    check(cudaSetDevice(device_), "cudaSetDevice");
+    for (Size size{size_}; scales_.size() < NUM_SCALES && size.width >= MIN_SCALE_SIZE &&
+                           size.height >= MIN_SCALE_SIZE;) {
+        if (!scales_.empty()) {
+            size = {(size.width + 1) / 2, (size.height + 1) / 2};
+        }
+        scales_.push_back(size);
+    }
+
+    const std::array<float, 256> table{srgb_to_linear_table()};
+    srgb_to_linear_ = allocate<float>(table.size());
+    check(cudaMemcpy(srgb_to_linear_.get(), table.data(), sizeof(table), cudaMemcpyHostToDevice),
+          "cudaMemcpy");
+    const std::size_t pixels{size_.pixels()};
+    reference_rgb_ = allocate<std::uint8_t>(3 * pixels);
+    distorted_rgb_ = allocate<std::uint8_t>(3 * pixels);
+    linear_[0] = allocate<float>(3 * pixels);
+    linear_[1] = allocate<float>(3 * Size{(width + 1) / 2, (height + 1) / 2}.pixels());
+    xyb_ = allocate<float>(3 * pixels);
+    mu_ = allocate<float>(3 * pixels);
+    sigma_sq_ = allocate<float>(3 * pixels);
+    sigma_cross_ = allocate<float>(3 * pixels);
+    row_blurred_ = allocate<float>(3 * pixels);
+    partial_sums_ = allocate<double>(NUM_SCALES * PARTIALS_PER_SCALE);
+    squared_error_ = allocate<unsigned long long>(1);
+
+    load_linear(reference, reference_rgb_.get());
+    for (std::size_t scale{0}; scale < scales_.size(); ++scale) {
+        const std::size_t samples{3 * scales_[scale].pixels()};
+        ReferenceScale& planes{reference_.emplace_back(ReferenceScale{
+            allocate<float>(samples), allocate<float>(samples), allocate<float>(samples)})};
+        positive_xyb(scale, planes.xyb.get());
+        blur(Plain{planes.xyb.get()}, scales_[scale], planes.mu.get());
+        blur(Product{planes.xyb.get(), planes.xyb.get()}, scales_[scale], planes.sigma_sq.get());
+    }
+    check(cudaDeviceSynchronize(), "reference pyramid");
+}
+
+Scores GpuScorer::score(const std::uint8_t* distorted) {
+    check(cudaSetDevice(device_), "cudaSetDevice");
+    load_linear(distorted, distorted_rgb_.get());
+    check(cudaMemset(squared_error_.get(), 0, sizeof(unsigned long long)), "cudaMemset");
+    squared_error<<<PSNR_BLOCKS, THREADS>>>(reference_rgb_.get(), distorted_rgb_.get(),
+                                            3 * size_.pixels(), squared_error_.get());
+    check(cudaGetLastError(), "squared_error");
+
+    std::vector<std::size_t> pixels{};
+    for (std::size_t scale{0}; scale < scales_.size(); ++scale) {
+        const Size size{scales_[scale]};
+        const ReferenceScale& reference{reference_[scale]};
+        positive_xyb(scale, xyb_.get());
+        blur(Plain{xyb_.get()}, size, mu_.get());
+        blur(Product{xyb_.get(), xyb_.get()}, size, sigma_sq_.get());
+        blur(Product{reference.xyb.get(), xyb_.get()}, size, sigma_cross_.get());
+        error_sums<<<dim3{SUM_BLOCKS, 3}, THREADS>>>(
+            reference.xyb.get(), reference.mu.get(), reference.sigma_sq.get(), xyb_.get(),
+            mu_.get(), sigma_sq_.get(), sigma_cross_.get(), size.pixels(),
+            partial_sums_.get() + scale * PARTIALS_PER_SCALE);
+        check(cudaGetLastError(), "error_sums");
+        pixels.push_back(size.pixels());
+    }
+
+    std::vector<double> partials(scales_.size() * PARTIALS_PER_SCALE);
+    check(cudaMemcpy(partials.data(), partial_sums_.get(), partials.size() * sizeof(double),
+                     cudaMemcpyDeviceToHost),
+          "cudaMemcpy");
+    unsigned long long total_squared_error{0};
+    check(cudaMemcpy(&total_squared_error, squared_error_.get(), sizeof(total_squared_error),
+                     cudaMemcpyDeviceToHost),
+          "cudaMemcpy");
+    return Scores{.psnr = psnr(total_squared_error, 3 * size_.pixels()),
+                  .ssimulacra2 = ssimulacra2(partials, pixels)};
+}
+
+void GpuScorer::load_linear(const std::uint8_t* rgb, std::uint8_t* device_rgb) {
+    const std::size_t pixels{size_.pixels()};
+    check(cudaMemcpy(device_rgb, rgb, 3 * pixels, cudaMemcpyHostToDevice), "cudaMemcpy");
+    srgb_to_linear<<<blocks(3 * pixels), THREADS>>>(device_rgb, srgb_to_linear_.get(), pixels,
+                                                    linear_[0].get());
+    check(cudaGetLastError(), "srgb_to_linear");
+}
+
+void GpuScorer::positive_xyb(std::size_t scale, float* xyb) {
+    const Size size{scales_[scale]};
+    if (scale > 0) {
+        const Size previous{scales_[scale - 1]};
+        downsample<<<blocks(3 * size.pixels()), THREADS>>>(
+            linear_[(scale - 1) % 2].get(), previous.width, previous.height,
+            linear_[scale % 2].get(), size.width, size.height);
+        check(cudaGetLastError(), "downsample");
+    }
+    linear_to_positive_xyb<<<blocks(size.pixels()), THREADS>>>(
+        linear_[scale % 2].get(), size.pixels(), -std::cbrt(OPSIN_BIAS), xyb);
+    check(cudaGetLastError(), "linear_to_positive_xyb");
+}
+
+template <typename Source>
+void GpuScorer::blur(const Source& source, Size size, float* out) {
+    constexpr std::uint32_t ROWS_PER_BLOCK{ROW_WARPS * WARP};
+    const std::uint32_t rows{3 * size.height};
+    blur_rows<<<(rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, ROWS_PER_BLOCK>>>(
+        source, static_cast<std::int32_t>(size.width), rows, gaussian_, row_blurred_.get());
+    check(cudaGetLastError(), "blur_rows");
+    blur_columns<<<blocks(3 * static_cast<std::size_t>(size.width)), THREADS>>>(
+        row_blurred_.get(), size.width, static_cast<std::int32_t>(size.height), gaussian_, out);
+    check(cudaGetLastError(), "blur_columns");
+}
+
+}  // namespace cujpegxl::tools

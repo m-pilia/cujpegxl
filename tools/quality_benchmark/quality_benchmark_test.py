@@ -1,10 +1,9 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Tests for the quality benchmark helpers and the pylibjxl metric contract.
+"""Tests for the quality benchmark helpers and its metric contract.
 
-GPU-free: only the helpers and the CPU-side libjxl metrics/round-trip are
-exercised. The codec encode paths (cujpegxl, nvJPEG) are not driven here.
+The codec encode paths (cujpegxl, nvJPEG) are not driven here.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import unittest
 import numpy as np
 
 import corpus_prep as cp
+import pygpumetrics
 import pylibjxl
 
 import quality_benchmark as qb
@@ -94,25 +94,29 @@ class DecodeJpegTest(unittest.TestCase):
 class MetricContractTest(unittest.TestCase):
     def test_identical_images_score_as_a_perfect_match(self) -> None:
         img = _gradient(64, 64)
-        self.assertAlmostEqual(pylibjxl.psnr(img, img), 99.0)
+        scores = pygpumetrics.Scorer(img).score(img)
+        self.assertEqual(scores.psnr, 99.0)
+        self.assertEqual(scores.ssimulacra2, 100.0)
         self.assertLess(pylibjxl.butteraugli(img, img), 0.05)
-        self.assertGreater(pylibjxl.ssimulacra2(img, img), 95.0)
 
     def test_scores_worsen_monotonically_with_distortion(self) -> None:
         original = _gradient(64, 64)
         mild = np.clip(original.astype(np.int16) + 12, 0, 255).astype(np.uint8)
         severe = np.clip(original.astype(np.int16) + 60, 0, 255).astype(np.uint8)
-        self.assertGreater(
-            pylibjxl.psnr(original, mild), pylibjxl.psnr(original, severe)
-        )
+        scorer = pygpumetrics.Scorer(original)
+        mild_scores = scorer.score(mild)
+        severe_scores = scorer.score(severe)
+        self.assertGreater(mild_scores.psnr, severe_scores.psnr)
         self.assertLess(
             pylibjxl.butteraugli(original, mild),
             pylibjxl.butteraugli(original, severe),
         )
-        self.assertGreater(
-            pylibjxl.ssimulacra2(original, mild),
-            pylibjxl.ssimulacra2(original, severe),
-        )
+        self.assertGreater(mild_scores.ssimulacra2, severe_scores.ssimulacra2)
+
+    def test_scorer_rejects_images_of_other_dimensions(self) -> None:
+        scorer = pygpumetrics.Scorer(_gradient(64, 64))
+        with self.assertRaises(ValueError):
+            scorer.score(_gradient(64, 32))
 
     def test_jxl_encode_decode_round_trips_through_libjxl(self) -> None:
         img = _gradient(64, 64)
@@ -122,7 +126,7 @@ class MetricContractTest(unittest.TestCase):
         decoded = pylibjxl.decode(encoded)
         self.assertEqual(decoded.shape, img.shape)
         self.assertEqual(decoded.dtype, np.uint8)
-        self.assertGreater(pylibjxl.psnr(img, decoded), 30.0)
+        self.assertGreater(pygpumetrics.Scorer(img).score(decoded).psnr, 30.0)
 
 
 class EnsureShapeTest(unittest.TestCase):
@@ -287,12 +291,13 @@ class BenchImagesTest(unittest.TestCase):
             Image.fromarray(rgb).save(frame)
             nv12 = cp.rgb_to_nv12(cp.box_downscale(rgb, rung.factor))
             reference = cp.nv12_to_rgb(nv12, rung.width, rung.height)
+            encoded = []
             for distance in cfg.distances:
                 jxl = pylibjxl.encode(reference, distance)
                 (tmp / f"{frame.stem}_{rung.name}_d={distance}.jxl").write_bytes(jxl)
-                expected.append(qb._row(frame.name, rung.name, "cujpegxl", f"d={distance}",
-                                        len(jxl), rung.width, rung.height, reference,
-                                        pylibjxl.decode(jxl)))
+                encoded.append(qb.Encoded("cujpegxl", f"d={distance}", jxl))
+            job = qb.ImageJob(frame.name, rung.name, rung.width, rung.height, reference, encoded)
+            expected.extend(qb.score_image(job, qb.decode_image(job), cfg.device))
             for codec, param in [("libjxl", "d=1.0"), ("libjxl", "d=4.0"), ("nvjpeg", "q=80")]:
                 row = qb.Row(**_row_dict(frame.name, codec, param, rung.name))
                 cached[(rung.name, frame.name, codec, param)] = row

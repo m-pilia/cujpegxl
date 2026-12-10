@@ -24,8 +24,8 @@ With --jxl-dir the cujpegxl files are read from a directory of files encoded
 elsewhere (e.g. on another device), named as in tools/corpus/jxl_dir, instead of
 being encoded here.
 
-Encoding runs in the main process; decoding and scoring, which dominate the
-runtime, run in --jobs worker processes.
+Encoding and the GPU metrics (ssimulacra2, PSNR) run in the main process;
+loading the frames, decoding and butteraugli run in --jobs worker processes.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ import argparse
 import collections
 import concurrent.futures
 import io
+import itertools
 import json
 import multiprocessing
 import os
@@ -48,6 +49,7 @@ from PIL import Image
 import corpus_prep as cp
 import cujpegxl
 import jxl_dir
+import pygpumetrics
 import pylibjxl
 import pynvjpeg
 
@@ -133,14 +135,6 @@ def _ycbcr_to_rgb(ycbcr_centered: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(ycbcr_centered @ cp.RGB_FROM_YCBCR.T), 0, 255).astype(np.uint8)
 
 
-def _score(reference: np.ndarray, distorted: np.ndarray) -> dict:
-    return {
-        "psnr": pylibjxl.psnr(reference, distorted),
-        "butteraugli": pylibjxl.butteraugli(reference, distorted),
-        "ssimulacra2": pylibjxl.ssimulacra2(reference, distorted),
-    }
-
-
 def decode_jpeg(jpeg_bytes: bytes) -> np.ndarray:
     """Decode nvJPEG output to RGB on the pipeline's BT.709 full-range convention.
 
@@ -189,21 +183,33 @@ class ImageJob:
     encoded: list[Encoded]
 
 
+@dataclass
+class Decoded:
+    rgb: np.ndarray
+    butteraugli: float
+
+
+def prepare_frame(source: pathlib.Path, rung: cp.Rung) -> tuple[bytes, np.ndarray]:
+    """Return the NV12 frame of `source` at `rung` and its RGB reconstruction."""
+    rgb = cp.load_rgb(source)
+    ensure_shape(rgb, cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT, source.name)
+    nv12 = cp.rgb_to_nv12(cp.box_downscale(rgb, rung.factor))
+    return nv12, cp.nv12_to_rgb(nv12, rung.width, rung.height)
+
+
 def encode_image(
     source: pathlib.Path,
     rung: cp.Rung,
+    nv12: bytes,
+    reference: np.ndarray,
     cfg: BenchConfig,
     encode_cujpegxl: CujpegxlFn,
     encode_references: bool,
 ) -> ImageJob:
     """Encode one frame with cujpegxl and, if `encode_references`, with libjxl and nvJPEG."""
-    rgb = cp.load_rgb(source)
-    ensure_shape(rgb, cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT, source.name)
     width = rung.width
     height = rung.height
-    nv12 = cp.rgb_to_nv12(cp.box_downscale(rgb, rung.factor))
     nv12_arr = np.frombuffer(nv12, dtype=np.uint8)
-    reference = cp.nv12_to_rgb(nv12, width, height)
 
     encoded = [
         Encoded("cujpegxl", f"d={d}", encode_cujpegxl(source.stem, rung, nv12_arr, d))
@@ -220,12 +226,34 @@ def encode_image(
     return ImageJob(source.name, rung.name, width, height, reference, encoded)
 
 
-def score_image(job: ImageJob) -> list[Row]:
-    return [
-        _row(job.image, job.resolution, e.codec, e.param, len(e.data), job.width, job.height,
-             job.reference, decode_jpeg(e.data) if e.codec == "nvjpeg" else pylibjxl.decode(e.data))
-        for e in job.encoded
-    ]
+def decode_image(job: ImageJob) -> list[Decoded]:
+    """Decode every encoding of `job` and score its butteraugli distance on the CPU."""
+    decoded = []
+    for e in job.encoded:
+        rgb = decode_jpeg(e.data) if e.codec == "nvjpeg" else pylibjxl.decode(e.data)
+        decoded.append(Decoded(rgb, pylibjxl.butteraugli(job.reference, rgb)))
+    return decoded
+
+
+def score_image(job: ImageJob, decoded: list[Decoded], device: int) -> list[Row]:
+    """Complete the rows of `job` with the GPU metrics of its `decoded` images."""
+    scorer = pygpumetrics.Scorer(job.reference, device)
+    rows = []
+    for e, d in zip(job.encoded, decoded, strict=True):
+        scores = scorer.score(d.rgb)
+        rows.append(Row(
+            image=job.image,
+            resolution=job.resolution,
+            codec=e.codec,
+            param=e.param,
+            coded_bytes=len(e.data),
+            bpp=bits_per_pixel(len(e.data), job.width, job.height),
+            ratio=compression_ratio(len(e.data), job.width, job.height),
+            psnr=scores.psnr,
+            butteraugli=d.butteraugli,
+            ssimulacra2=scores.ssimulacra2,
+        ))
+    return rows
 
 
 def bench_images(
@@ -236,54 +264,44 @@ def bench_images(
     cached: dict[tuple[str, str, str, str], Row] | None,
     jobs: int,
 ) -> list[Row]:
-    """Encode in this process and decode and score in `jobs` worker processes.
+    """Encode and run the GPU metrics here; prepare, decode and run butteraugli in workers.
 
-    Encoding stays here so that the GPU codecs use a single CUDA context; the
-    CPU-bound decoding and scoring dominate the runtime. The workers are spawned
-    rather than forked, since a forked child cannot use the parent's CUDA state.
-    At most 2 * `jobs` images are in flight to bound the memory held by queued
-    references. Rows are returned in frame order, as with a serial run.
+    The GPU codecs and metrics share this process's single CUDA context. The
+    workers are spawned rather than forked, since a forked child cannot use the
+    parent's CUDA state. Frames are prepared at most `jobs` ahead and at most
+    2 * `jobs` images are decoding, to bound the memory held by queued frames,
+    references and decoded images. Rows are returned in frame order, as with a
+    serial run.
     """
     rows: list[Row] = []
-    pending: collections.deque[tuple[concurrent.futures.Future, list[Row]]] = (
+    pending: collections.deque[tuple[ImageJob, concurrent.futures.Future, list[Row]]] = (
         collections.deque())
 
     def collect_oldest() -> None:
-        future, cached_rows = pending.popleft()
-        rows.extend(future.result())
+        job, future, cached_rows = pending.popleft()
+        rows.extend(score_image(job, future.result(), cfg.device))
         rows.extend(cached_rows)
 
     with concurrent.futures.ProcessPoolExecutor(
         jobs, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
+        submissions = (pool.submit(prepare_frame, source, rung) for source in frames)
+        prepared = collections.deque(itertools.islice(submissions, jobs))
         for source in frames:
-            job = encode_image(source, rung, cfg, encode_cujpegxl,
+            nv12, reference = prepared.popleft().result()
+            prepared.extend(itertools.islice(submissions, 1))
+            job = encode_image(source, rung, nv12, reference, cfg, encode_cujpegxl,
                                encode_references=cached is None)
             cached_rows = [] if cached is None else [
                 *(cached[(rung.name, source.name, "libjxl", f"d={d}")] for d in cfg.distances),
                 *(cached[(rung.name, source.name, "nvjpeg", f"q={q}")] for q in cfg.qualities),
             ]
-            pending.append((pool.submit(score_image, job), cached_rows))
+            pending.append((job, pool.submit(decode_image, job), cached_rows))
             if len(pending) > 2 * jobs:
                 collect_oldest()
         while pending:
             collect_oldest()
     return rows
-
-
-def _row(image: str, resolution: str, codec: str, param: str, coded_bytes: int,
-         width: int, height: int, reference: np.ndarray, decoded: np.ndarray) -> Row:
-    scores = _score(reference, decoded)
-    return Row(
-        image=image,
-        resolution=resolution,
-        codec=codec,
-        param=param,
-        coded_bytes=coded_bytes,
-        bpp=bits_per_pixel(coded_bytes, width, height),
-        ratio=compression_ratio(coded_bytes, width, height),
-        **scores,
-    )
 
 
 def load_cached_rows(
@@ -386,7 +404,8 @@ def main(argv: list[str] | None = None) -> int:
         "--jobs",
         type=int,
         default=os.cpu_count(),
-        help="Worker processes that decode and score (default: CPU count).",
+        help="Worker processes that load frames, decode and score butteraugli "
+        "(default: CPU count).",
     )
     args = parser.parse_args(argv)
 

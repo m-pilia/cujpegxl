@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // Testonly Python bindings over libjxl for the quality benchmark: JXL
-// encode/decode through the public C API, and the three image-quality metrics
-// (butteraugli, ssimulacra2, PSNR) computed against the reference libjxl
-// implementations so the numbers match cjxl's distance calibration.
+// encode/decode through the public C API, and butteraugli computed by the
+// reference libjxl implementation so the numbers match cjxl's distance
+// calibration.
 
 // Python.h must precede the standard headers.
 #include <nanobind/nanobind.h>
@@ -26,11 +26,7 @@
 #include <jxl/types.h>
 
 #include "lib/jxl/butteraugli/butteraugli.h"
-#include "lib/jxl/color_encoding_internal.h"
 #include "lib/jxl/image.h"
-#include "lib/jxl/image_bundle.h"
-#include "lib/jxl/image_metadata.h"
-#include "tools/ssimulacra2.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -74,7 +70,7 @@ void check_same_size(const Planes& a, const Planes& b) {
     }
 }
 
-jxl::Image3F image3f_from_rgb(JxlMemoryManager* mm, const Planes& p, bool linearize) {
+jxl::Image3F linear_image3f_from_rgb(JxlMemoryManager* mm, const Planes& p) {
     auto img_or = jxl::Image3F::Create(mm, p.width, p.height);
     if (!img_or.ok()) {
         throw std::runtime_error("Image3F::Create failed");
@@ -89,26 +85,11 @@ jxl::Image3F image3f_from_rgb(JxlMemoryManager* mm, const Planes& p, bool linear
             float* row{img.PlaneRow(c, y)};
             const std::uint8_t* src{p.rgb + (static_cast<std::size_t>(y) * p.width) * 3};
             for (std::uint32_t x{0}; x < p.width; ++x) {
-                row[x] = linearize ? srgb_eotf(src[x * 3 + c]) : src[x * 3 + c] / 255.0f;
+                row[x] = srgb_eotf(src[x * 3 + c]);
             }
         }
     }
     return img;
-}
-
-// Builds an ImageBundle in sRGB [0,1] with SDR intensity target, the form both
-// JxlButteraugliComparator and ComputeSSIMULACRA2 expect. `metadata` must
-// outlive the returned bundle (both live in the caller's scope).
-jxl::ImageBundle imagebundle_from_rgb(JxlMemoryManager* mm, jxl::ImageMetadata* metadata,
-                                      const Planes& p) {
-    metadata->SetUintSamples(8);
-    metadata->color_encoding = jxl::ColorEncoding::SRGB(false);
-    jxl::Image3F color{image3f_from_rgb(mm, p, /*linearize=*/false)};
-    jxl::ImageBundle bundle(mm, metadata);
-    if (!bundle.SetFromImage(std::move(color), jxl::ColorEncoding::SRGB(false))) {
-        throw std::runtime_error("SetFromImage failed");
-    }
-    return bundle;
 }
 
 nb::bytes encode_jxl(const RgbImage& rgb, float distance) {
@@ -251,8 +232,8 @@ double butteraugli_score(const RgbImage& a, const RgbImage& b) {
     const Planes pb{take_rgb(b)};
     check_same_size(pa, pb);
     JxlMemoryManager mm{make_memory_manager()};
-    jxl::Image3F lin0{image3f_from_rgb(&mm, pa, /*linearize=*/true)};
-    jxl::Image3F lin1{image3f_from_rgb(&mm, pb, /*linearize=*/true)};
+    jxl::Image3F lin0{linear_image3f_from_rgb(&mm, pa)};
+    jxl::Image3F lin1{linear_image3f_from_rgb(&mm, pb)};
     jxl::ButteraugliParams params;
     params.intensity_target = kSdrIntensityTarget;
     auto comp_or{jxl::ButteraugliComparator::Make(lin0, params)};
@@ -271,46 +252,11 @@ double butteraugli_score(const RgbImage& a, const RgbImage& b) {
     return jxl::ButteraugliScoreFromDiffmap(diffmap, &params);
 }
 
-double ssimulacra2_score(const RgbImage& a, const RgbImage& b) {
-    const Planes pa{take_rgb(a)};
-    const Planes pb{take_rgb(b)};
-    check_same_size(pa, pb);
-    JxlMemoryManager mm{make_memory_manager()};
-    jxl::ImageMetadata md0;
-    jxl::ImageMetadata md1;
-    jxl::ImageBundle b0{imagebundle_from_rgb(&mm, &md0, pa)};
-    jxl::ImageBundle b1{imagebundle_from_rgb(&mm, &md1, pb)};
-    auto result{ComputeSSIMULACRA2(b0, b1)};
-    if (!result.ok()) {
-        throw std::runtime_error("ComputeSSIMULACRA2 failed");
-    }
-    return std::move(result).value_().Score();
-}
-
-double psnr_score(const RgbImage& a, const RgbImage& b) {
-    const Planes pa{take_rgb(a)};
-    const Planes pb{take_rgb(b)};
-    check_same_size(pa, pb);
-    double sse{0.0};
-    const std::size_t n{static_cast<std::size_t>(pa.width) * pa.height * 3};
-    for (std::size_t i{0}; i < n; ++i) {
-        const double d{static_cast<double>(pa.rgb[i]) - static_cast<double>(pb.rgb[i])};
-        sse += d * d;
-    }
-    if (sse == 0.0) {
-        return 99.0;
-    }
-    const double mse{sse / static_cast<double>(n)};
-    return 10.0 * std::log10(255.0 * 255.0 / mse);
-}
-
 }  // namespace
 
 NB_MODULE(pylibjxl, m) {
-    m.doc() = "libjxl encode/decode + quality metrics for the quality benchmark";
+    m.doc() = "libjxl encode/decode + butteraugli for the quality benchmark";
     m.def("encode", &encode_jxl, "rgb"_a, "distance"_a = 1.0f);
     m.def("decode", &decode_jxl, "data"_a);
     m.def("butteraugli", &butteraugli_score, "reference"_a, "distorted"_a);
-    m.def("ssimulacra2", &ssimulacra2_score, "reference"_a, "distorted"_a);
-    m.def("psnr", &psnr_score, "reference"_a, "distorted"_a);
 }
