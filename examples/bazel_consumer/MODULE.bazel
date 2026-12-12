@@ -41,15 +41,11 @@ cuda.redist_json(
 cuda.toolkit(name = "cuda")
 use_repo(cuda, "cuda")
 
-# Overrides apply only from the root module, so the consumer carries the same
-# rules_cuda patches as cujpegxl; the patch files link to cujpegxl's copies.
-single_version_override(
+# cujpegxl requires rules_cuda fixes that are not in a release yet, and Bazel
+# ignores overrides outside the root module, so the consumer pins the same
+# rules_cuda commit as cujpegxl's MODULE.bazel.
+git_override(
     module_name = "rules_cuda",
-    patch_strip = 1,
-    patches = [
-        "//:nvjpeg-static-deps.patch",
-        "//:clang-cuda-root.patch",
-        "//:mixed-version-culibos.patch",
-    ],
-    version = "0.4.0",
+    commit = "dfdb36fc6da727afc58087e0d736bf9ae5b60624",
+    remote = "https://github.com/bazel-contrib/rules_cuda.git",
 )

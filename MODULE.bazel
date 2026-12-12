@@ -60,15 +60,13 @@ cuda.redist_json(
 cuda.toolkit(name = "cuda")
 use_repo(cuda, "cuda")
 
-single_version_override(
+# Unreleased upstream fixes this build requires: a Clang CUDA root for
+# redistributions (#533), the static nvJPEG link dependencies (#543) and culibos
+# with mixed CUDA 12 and 13 releases (#549).
+git_override(
     module_name = "rules_cuda",
-    patch_strip = 1,
-    patches = [
-        "//third_party/rules_cuda:nvjpeg-static-deps.patch",
-        "//third_party/rules_cuda:clang-cuda-root.patch",
-        "//third_party/rules_cuda:mixed-version-culibos.patch",
-    ],
-    version = "0.4.0",
+    commit = "dfdb36fc6da727afc58087e0d736bf9ae5b60624",
+    remote = "https://github.com/bazel-contrib/rules_cuda.git",
 )
 
 # Development- and test-only dependencies. Marked dev so downstream consumers

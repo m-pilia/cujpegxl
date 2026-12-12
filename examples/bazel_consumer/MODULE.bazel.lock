@@ -139,8 +139,6 @@
     "https://bcr.bazel.build/modules/rules_cc/0.2.22/MODULE.bazel": "94df4328edef9e44d38de5e73b037cd348e75e7ae55f4e21bf07878c41a31ebb",
     "https://bcr.bazel.build/modules/rules_cc/0.2.22/source.json": "b2d6d6f9c332ce269ad75b89c6f3168d809a66173c9040210fb9bcc733ab42fa",
     "https://bcr.bazel.build/modules/rules_cc/0.2.8/MODULE.bazel": "f1df20f0bf22c28192a794f29b501ee2018fa37a3862a1a2132ae2940a23a642",
-    "https://bcr.bazel.build/modules/rules_cuda/0.4.0/MODULE.bazel": "1add3a738780daef06c8d0b2e769be8d32e873bc4924762d8da8c71cf7e928f5",
-    "https://bcr.bazel.build/modules/rules_cuda/0.4.0/source.json": "b2f3ff92e6aea97740ae52cbcc6c47065d5c200db3dbc6d4ad599a04a4de64dc",
     "https://bcr.bazel.build/modules/rules_foreign_cc/0.9.0/MODULE.bazel": "c9e8c682bf75b0e7c704166d79b599f93b72cfca5ad7477df596947891feeef6",
     "https://bcr.bazel.build/modules/rules_fuzzing/0.5.2/MODULE.bazel": "40c97d1144356f52905566c55811f13b299453a14ac7769dfba2ac38192337a8",
     "https://bcr.bazel.build/modules/rules_java/4.0.0/MODULE.bazel": "5a78a7ae82cd1a33cef56dc578c7d2a46ed0dca12643ee45edbb8417899e6f74",
@@ -225,8 +223,8 @@
   "moduleExtensions": {
     "@@rules_cuda+//cuda:extensions.bzl%toolchain": {
       "general": {
-        "bzlTransitiveDigest": "1wQIUF+kfTcyVLBQ27L1lovc6DB3DNS63yUfIpsvXrw=",
-        "usagesDigest": "WzQyA2o7WFR1KXpzfWX7hda5iTEBAxNeb9sXxPtBTEY=",
+        "bzlTransitiveDigest": "cEE8xvyPhZ6wOkKf4htteT+eXi/Fq+uigl2ELZRqung=",
+        "usagesDigest": "ZlrjIy/DE0UTMvGhVC8kDH4lzsVzpp0TFQGXY//FEyM=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
           "REPO_MAPPING:bazel_features+,bazel_features_version bazel_features++version_extension+bazel_features_version",
@@ -452,6 +450,20 @@
               "toolkit_version": "12.9.2"
             }
           },
+          "cuda_sanitizer_linux_x86_64_12_9_2": {
+            "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
+            "attributes": {
+              "component_name": "sanitizer",
+              "descriptive_name": "CUDA Compute Sanitizer API",
+              "urls": [
+                "https://developer.download.nvidia.com/compute/cuda/redist/cuda_sanitizer_api/linux-x86_64/cuda_sanitizer_api-linux-x86_64-12.9.79-archive.tar.xz"
+              ],
+              "sha256": "e23aad21132ff58b92a22aad372a7048793400b79c625665d325d4ecec6979bf",
+              "strip_prefix": "cuda_sanitizer_api-linux-x86_64-12.9.79-archive",
+              "version": "12.9.79",
+              "toolkit_version": "12.9.2"
+            }
+          },
           "cuda_nvrtc_linux_x86_64_12_9_2": {
             "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_component",
             "attributes": {
@@ -480,14 +492,247 @@
               "toolkit_version": "12.9.2"
             }
           },
+          "cuda_cccl": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cccl",
+              "version_repos": {
+                "12.9.2": "@cuda_cccl_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cublas": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cublas",
+              "version_repos": {
+                "12.9.2": "@cuda_cublas_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cudart": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cudart",
+              "version_repos": {
+                "12.9.2": "@cuda_cudart_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cufft": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cufft",
+              "version_repos": {
+                "12.9.2": "@cuda_cufft_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cufile": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cufile",
+              "version_repos": {
+                "12.9.2": "@cuda_cufile_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cupti": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cupti",
+              "version_repos": {
+                "12.9.2": "@cuda_cupti_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_curand": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "curand",
+              "version_repos": {
+                "12.9.2": "@cuda_curand_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cusolver": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cusolver",
+              "version_repos": {
+                "12.9.2": "@cuda_cusolver_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_cusparse": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "cusparse",
+              "version_repos": {
+                "12.9.2": "@cuda_cusparse_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_npp": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "npp",
+              "version_repos": {
+                "12.9.2": "@cuda_npp_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvcc": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvcc",
+              "version_repos": {
+                "12.9.2": "@cuda_nvcc_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvidia_fs": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvidia_fs",
+              "version_repos": {
+                "12.9.2": "@cuda_nvidia_fs_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvjitlink": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvjitlink",
+              "version_repos": {
+                "12.9.2": "@cuda_nvjitlink_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvjpeg": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvjpeg",
+              "version_repos": {
+                "12.9.2": "@cuda_nvjpeg_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvml": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvml",
+              "version_repos": {
+                "12.9.2": "@cuda_nvml_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvrtc": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvrtc",
+              "version_repos": {
+                "12.9.2": "@cuda_nvrtc_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_nvtx": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "nvtx",
+              "version_repos": {
+                "12.9.2": "@cuda_nvtx_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
+          "cuda_sanitizer": {
+            "repoRuleId": "@@rules_cuda+//cuda:platform_alias_extension.bzl%version_alias_repo",
+            "attributes": {
+              "component_name": "sanitizer",
+              "version_repos": {
+                "12.9.2": "@cuda_sanitizer_linux_x86_64_12_9_2"
+              },
+              "versions": [
+                "12.9.2"
+              ],
+              "default_version": "12.9.2"
+            }
+          },
           "cuda_toolchain_12_9_2": {
             "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_toolkit",
             "attributes": {
               "components_mapping": {
-                "cudart": "@cuda_cudart_linux_x86_64_12_9_2",
-                "nvcc": "@cuda_nvcc_linux_x86_64_12_9_2",
                 "cccl": "@cuda_cccl_linux_x86_64_12_9_2",
                 "cublas": "@cuda_cublas_linux_x86_64_12_9_2",
+                "cudart": "@cuda_cudart_linux_x86_64_12_9_2",
                 "cufft": "@cuda_cufft_linux_x86_64_12_9_2",
                 "cufile": "@cuda_cufile_linux_x86_64_12_9_2",
                 "cupti": "@cuda_cupti_linux_x86_64_12_9_2",
@@ -495,12 +740,14 @@
                 "cusolver": "@cuda_cusolver_linux_x86_64_12_9_2",
                 "cusparse": "@cuda_cusparse_linux_x86_64_12_9_2",
                 "npp": "@cuda_npp_linux_x86_64_12_9_2",
+                "nvcc": "@cuda_nvcc_linux_x86_64_12_9_2",
                 "nvidia_fs": "@cuda_nvidia_fs_linux_x86_64_12_9_2",
                 "nvjitlink": "@cuda_nvjitlink_linux_x86_64_12_9_2",
                 "nvjpeg": "@cuda_nvjpeg_linux_x86_64_12_9_2",
                 "nvml": "@cuda_nvml_linux_x86_64_12_9_2",
                 "nvrtc": "@cuda_nvrtc_linux_x86_64_12_9_2",
-                "nvtx": "@cuda_nvtx_linux_x86_64_12_9_2"
+                "nvtx": "@cuda_nvtx_linux_x86_64_12_9_2",
+                "sanitizer": "@cuda_sanitizer_linux_x86_64_12_9_2"
               },
               "version": "12.9.2"
             }
@@ -508,28 +755,31 @@
           "cuda": {
             "repoRuleId": "@@rules_cuda+//cuda/private:repositories.bzl%cuda_toolkit",
             "attributes": {
-              "components_mapping": {
-                "cudart": "@cuda_cudart_linux_x86_64_12_9_2",
-                "nvcc": "@cuda_nvcc_linux_x86_64_12_9_2",
-                "cccl": "@cuda_cccl_linux_x86_64_12_9_2",
-                "cublas": "@cuda_cublas_linux_x86_64_12_9_2",
-                "cufft": "@cuda_cufft_linux_x86_64_12_9_2",
-                "cufile": "@cuda_cufile_linux_x86_64_12_9_2",
-                "cupti": "@cuda_cupti_linux_x86_64_12_9_2",
-                "curand": "@cuda_curand_linux_x86_64_12_9_2",
-                "cusolver": "@cuda_cusolver_linux_x86_64_12_9_2",
-                "cusparse": "@cuda_cusparse_linux_x86_64_12_9_2",
-                "npp": "@cuda_npp_linux_x86_64_12_9_2",
-                "nvidia_fs": "@cuda_nvidia_fs_linux_x86_64_12_9_2",
-                "nvjitlink": "@cuda_nvjitlink_linux_x86_64_12_9_2",
-                "nvjpeg": "@cuda_nvjpeg_linux_x86_64_12_9_2",
-                "nvml": "@cuda_nvml_linux_x86_64_12_9_2",
-                "nvrtc": "@cuda_nvrtc_linux_x86_64_12_9_2",
-                "nvtx": "@cuda_nvtx_linux_x86_64_12_9_2"
-              },
               "version": "12.9.2",
               "toolchain_repositories": {
                 "12.9.2": "@cuda_toolchain_12_9_2"
+              },
+              "toolchain_components": {
+                "12.9.2": [
+                  "cccl",
+                  "cublas",
+                  "cudart",
+                  "cufft",
+                  "cufile",
+                  "cupti",
+                  "curand",
+                  "cusolver",
+                  "cusparse",
+                  "npp",
+                  "nvcc",
+                  "nvidia_fs",
+                  "nvjitlink",
+                  "nvjpeg",
+                  "nvml",
+                  "nvrtc",
+                  "nvtx",
+                  "sanitizer"
+                ]
               }
             }
           }
