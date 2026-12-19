@@ -35,8 +35,6 @@ build:jetson_jp72 --@rules_cuda//cuda:archs=sm_87
 build:jetson_jp72 --@rules_cuda//cuda:aarch64=sbsa
 build:jetson_jp72 --@rules_cuda//cuda:version=13.2.1
 
-build:gjxl --define=gjxl_benchmark=true
-
 test --test_output=errors
 
 build:asan --features=asan

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 
 #include "tools/benchmark/benchmark_stats.h"
 
@@ -42,6 +43,20 @@ float parse_distance(const char* value) {
     return distance;
 }
 
+RgbCodec parse_codec(const std::string_view value) {
+    if (value == "libjxl") {
+        return RgbCodec::LIBJXL;
+    }
+    if (value == "gjxl") {
+        return RgbCodec::GJXL;
+    }
+    die(std::string("invalid codec: ") + std::string(value));
+}
+
+std::string_view codec_name(const RgbCodec codec) {
+    return codec == RgbCodec::GJXL ? "gjxl" : "libjxl";
+}
+
 std::vector<std::uint8_t> load_rgb(const std::string& path, std::size_t expected_size) {
     std::ifstream stream{path, std::ios::binary};
     if (!stream) {
@@ -57,18 +72,26 @@ std::vector<std::uint8_t> load_rgb(const std::string& path, std::size_t expected
 
 }  // namespace
 
-RgbBenchArgs parse_rgb_bench_args(int argc, char** argv, bool has_device) {
-    const int first_file{has_device ? 8 : 7};
-    if (argc <= first_file) {
-        die("usage: WIDTH HEIGHT ITERATIONS WARMUP DISTANCE EFFORT [DEVICE] FILE.rgb [...]");
+RgbBenchArgs parse_rgb_bench_args(int argc, char** argv) {
+    constexpr const char* USAGE{
+        "usage: libjxl|gjxl WIDTH HEIGHT ITERATIONS WARMUP DISTANCE EFFORT [DEVICE (gjxl only)] "
+        "FILE.rgb [...]"};
+    if (argc < 2) {
+        die(USAGE);
     }
-    const long width{parse_integer(argv[1], "width")};
-    const long height{parse_integer(argv[2], "height")};
-    const long iterations{parse_integer(argv[3], "iterations")};
-    const long warmup{parse_integer(argv[4], "warmup")};
-    const float distance{parse_distance(argv[5])};
-    const long effort{parse_integer(argv[6], "effort")};
-    const long device{has_device ? parse_integer(argv[7], "device") : 0};
+    const RgbCodec codec{parse_codec(argv[1])};
+    const bool has_device{codec == RgbCodec::GJXL};
+    const int first_file{has_device ? 9 : 8};
+    if (argc <= first_file) {
+        die(USAGE);
+    }
+    const long width{parse_integer(argv[2], "width")};
+    const long height{parse_integer(argv[3], "height")};
+    const long iterations{parse_integer(argv[4], "iterations")};
+    const long warmup{parse_integer(argv[5], "warmup")};
+    const float distance{parse_distance(argv[6])};
+    const long effort{parse_integer(argv[7], "effort")};
+    const long device{has_device ? parse_integer(argv[8], "device") : 0};
     if (width < 1 || width > std::numeric_limits<std::uint32_t>::max() || height < 1 ||
         height > std::numeric_limits<std::uint32_t>::max() || iterations < 1 ||
         iterations > std::numeric_limits<std::int32_t>::max() || warmup < 0 ||
@@ -79,6 +102,7 @@ RgbBenchArgs parse_rgb_bench_args(int argc, char** argv, bool has_device) {
         die("invalid dimensions, iterations, warmup, effort, or device");
     }
     return RgbBenchArgs{
+        .codec = codec,
         .width = static_cast<std::uint32_t>(width),
         .height = static_cast<std::uint32_t>(height),
         .iterations = static_cast<std::int32_t>(iterations),
@@ -90,8 +114,9 @@ RgbBenchArgs parse_rgb_bench_args(int argc, char** argv, bool has_device) {
     };
 }
 
-int run_rgb_bench(const RgbBenchArgs& args, std::string_view codec, bool uses_device,
+int run_rgb_bench(const RgbBenchArgs& args,
                   const std::function<std::size_t(const std::vector<std::uint8_t>&)>& encode) {
+    const std::string_view codec{codec_name(args.codec)};
     const std::size_t expected_size{static_cast<std::size_t>(args.width) * args.height * 3};
     std::vector<std::vector<std::uint8_t>> images;
     images.reserve(args.files.size());
@@ -107,7 +132,7 @@ int run_rgb_bench(const RgbBenchArgs& args, std::string_view codec, bool uses_de
     std::printf("  warmup:     %d\n", args.warmup);
     std::printf("  distance:   %.2f\n", args.distance);
     std::printf("  effort:     %d\n", args.effort);
-    if (uses_device) {
+    if (args.codec == RgbCodec::GJXL) {
         std::printf("  device:     %d\n", args.device);
     }
     std::printf("  profile:    false\n");

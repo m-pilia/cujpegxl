@@ -1,4 +1,5 @@
 exports_files([
+    "gjxl/clang-cuda-host-minmax.patch",
     "gjxl/gjxl.BUILD.bazel",
-    "gjxl/gcc16-compiler-check.patch",
+    "gjxl/storage-toolchain-check.patch",
 ])

@@ -124,7 +124,10 @@ http_archive(
 http_archive(
     name = "gjxl",
     build_file = "//third_party:gjxl/gjxl.BUILD.bazel",
-    patches = ["//third_party:gjxl/gcc16-compiler-check.patch"],
+    patches = [
+        "//third_party:gjxl/clang-cuda-host-minmax.patch",
+        "//third_party:gjxl/storage-toolchain-check.patch",
+    ],
     patch_strip = 1,
     sha256 = "a91f9d789e090c7f3bca285d1f10623bc078e38a862ccc15fe3fddbc198f82a1",
     strip_prefix = "gjxl-d3734bac27993a6ee939232e36fb1afbc965bfc7",

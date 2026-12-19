@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <string_view>
 #include <vector>
 
+enum class RgbCodec : std::uint8_t { LIBJXL, GJXL };
+
 struct RgbBenchArgs {
+    RgbCodec codec;
     std::uint32_t width;
     std::uint32_t height;
     std::int32_t iterations;
@@ -20,7 +22,7 @@ struct RgbBenchArgs {
     std::vector<std::string> files;
 };
 
-RgbBenchArgs parse_rgb_bench_args(int argc, char** argv, bool has_device);
+RgbBenchArgs parse_rgb_bench_args(int argc, char** argv);
 
-int run_rgb_bench(const RgbBenchArgs& args, std::string_view codec, bool uses_device,
+int run_rgb_bench(const RgbBenchArgs& args,
                   const std::function<std::size_t(const std::vector<std::uint8_t>&)>& encode);

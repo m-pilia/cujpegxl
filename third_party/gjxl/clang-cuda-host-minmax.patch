@@ -1,0 +1,40 @@
+diff --git a/src/gpu/cuda/cuda_aq_resident_kernels.cu b/src/gpu/cuda/cuda_aq_resident_kernels.cu
+--- a/src/gpu/cuda/cuda_aq_resident_kernels.cu
++++ b/src/gpu/cuda/cuda_aq_resident_kernels.cu
+@@ -3,6 +3,7 @@
+ 
+ #include "gpu/cuda/cuda_kernel_profile.h"
+ #include <cuda_runtime.h>
++#include <algorithm>
+ 
+ #include <cmath>
+ #include <cstddef>
+@@ -2026,7 +2027,7 @@ cudaError_t LaunchCudaAqResidentPolicyInitialize(
+     const float* quant_field, float* initial_quant_field, float* scores,
+     unsigned int* error, CudaAqResidentPolicyParams params,
+     cudaStream_t stream) {
+-  const uint32_t count = max(params.block_count, params.score_count);
++  const uint32_t count = std::max(params.block_count, params.score_count);
+   const uint32_t blocks = (count + kThreads - 1) / kThreads;
+   if (::gjxl::cuda_internal::CudaKernelProfileScope profile_scope{"ResidentPolicyInitializeKernel", blocks, kThreads, stream}; profile_scope) {
+     ResidentPolicyInitializeKernel<<<blocks, kThreads, 0, stream>>>(
+diff --git a/src/gpu/cuda/cuda_direct_ac_pack_kernels.cu b/src/gpu/cuda/cuda_direct_ac_pack_kernels.cu
+--- a/src/gpu/cuda/cuda_direct_ac_pack_kernels.cu
++++ b/src/gpu/cuda/cuda_direct_ac_pack_kernels.cu
+@@ -3,6 +3,7 @@
+ #include "gpu/cuda/cuda_kernel_profile.h"
+ #include "gpu/cuda/cuda_direct_ac_pack_kernels.h"
+ #include <cuda_runtime.h>
++#include <algorithm>
+ #include <cstddef>
+ 
+ namespace gjxl::cuda_internal {
+@@ -58,7 +59,7 @@ cudaError_t LaunchCudaPackCompactAcGroups(
+       reinterpret_cast<uintptr_t>(bytes) % 4 != 0 ||
+       reinterpret_cast<uintptr_t>(words) % 8 != 0)
+     return cudaErrorInvalidValue;
+-  const uint32_t threads = min(256u, max(32u, batch.coefficient_count / 4));
++  const uint32_t threads = std::min(256u, std::max(32u, batch.coefficient_count / 4));
+   if (::gjxl::cuda_internal::CudaKernelProfileScope profile_scope{"PackCompactAcGroupsKernel", batch.anchor_count, threads, stream}; profile_scope) {
+     PackCompactAcGroupsKernel<<<batch.anchor_count, threads, 0, stream>>>(
+         anchors, destination_offsets, source, bytes, words, flags, batch,

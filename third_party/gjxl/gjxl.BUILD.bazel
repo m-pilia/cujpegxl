@@ -1,22 +1,193 @@
 load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cuda//cuda:defs.bzl", "cuda_library")
+
+# Mirrors the CMake targets of upstream's CUDA build (GJXL_ENABLE_CUDA=ON, the
+# default GJXL_BUILD_CUDA_RESIDENT_TOKEN_EXPERIMENT=ON, no Metal), compiled by
+# this repository's toolchains so that it cross-builds like the rest.
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["CMakeLists.txt"])
+CXX_COPTS = ["-std=c++20"]
 
-filegroup(
-    name = "sources",
-    srcs = glob([
-        "CMakeLists.txt",
-        "cmake/**",
-        "include/**",
-        "src/**",
-        "tools/**",
+# cuda_library does not take the global --copt=-O3. Upstream compiles CUDA
+# sources as C++17.
+CUDA_COPTS = [
+    "-O3",
+    "-std=c++17",
+]
+
+DEFINES = ["GJXL_CUDA_RESIDENT_TOKEN_EXPERIMENT=1"]
+
+cc_library(
+    name = "headers",
+    hdrs = glob([
+        "include/**/*.h",
+        "include/**/*.hpp",
+        "src/**/*.h",
+        "src/**/*.cuh",
+        "src/**/*.inc",
     ]),
+    defines = DEFINES,
+    includes = [
+        "include",
+        "src",
+    ],
 )
 
 cc_library(
-    name = "c_api_headers",
+    name = "codec",
+    srcs = [
+        "src/codec/ac_strategy.cpp",
+        "src/codec/ac_strategy_storage_plan.cpp",
+        "src/codec/adaptive_quantization.cpp",
+        "src/codec/adaptive_quantization_storage_plan.cpp",
+        "src/codec/butteraugli.cpp",
+        "src/codec/butteraugli_distance_internal.cpp",
+        "src/codec/butteraugli_internal.cpp",
+        "src/codec/chroma_from_luma.cpp",
+        "src/codec/codestream.cpp",
+        "src/codec/color_transform.cpp",
+        "src/codec/convolution.cpp",
+        "src/codec/dc_conversion.cpp",
+        "src/codec/dc_smoothing.cpp",
+        "src/codec/dct.cpp",
+        "src/codec/epf.cpp",
+        "src/codec/epf_search.cpp",
+        "src/codec/frame_metadata.cpp",
+        "src/codec/frontend_storage_plan.cpp",
+        "src/codec/gaborish.cpp",
+        "src/codec/loop_filter.cpp",
+        "src/codec/maximum_error.cpp",
+        "src/codec/modular/frame.cpp",
+        "src/codec/modular/geometry.cpp",
+        "src/codec/modular/image.cpp",
+        "src/codec/modular/transform/palette.cpp",
+        "src/codec/modular/transform/squeeze.cpp",
+        "src/codec/modular/transform/transform.cpp",
+        "src/codec/modular/tree_learning.cpp",
+        "src/codec/perceptual_storage_plan.cpp",
+        "src/codec/quantization.cpp",
+        "src/codec/quantization_pipeline.cpp",
+        "src/codec/reconstruction.cpp",
+        "src/codec/vardct/dc_quantization.cpp",
+        "src/codec/vardct_frame.cpp",
+    ],
+    copts = CXX_COPTS,
+    linkopts = ["-pthread"],
+    deps = [":headers"],
+)
+
+cc_library(
+    name = "gpu",
+    srcs = [
+        "src/gpu/image.cpp",
+        "src/gpu/ops/ac_strategy_search.cpp",
+        "src/gpu/ops/ac_strategy_storage_plan.cpp",
+        "src/gpu/ops/adaptive_quantization.cpp",
+        "src/gpu/ops/butteraugli.cpp",
+        "src/gpu/ops/gaborish.cpp",
+        "src/gpu/ops/profile_storage_plan.cpp",
+        "src/gpu/ops/quantization_pipeline.cpp",
+        "src/gpu/scratch.cpp",
+    ],
+    copts = CXX_COPTS,
+    deps = [":codec"],
+)
+
+cuda_library(
+    name = "cuda_kernels",
+    srcs = [
+        "src/gpu/cuda/cuda_ac_group_kernels.cu",
+        "src/gpu/cuda/cuda_ac_strategy_kernels.cu",
+        "src/gpu/cuda/cuda_ac_tokenization_kernels.cu",
+        "src/gpu/cuda/cuda_aq_butteraugli_kernels.cu",
+        "src/gpu/cuda/cuda_aq_cpu_order_kernels.cu",
+        "src/gpu/cuda/cuda_aq_exact_kernels.cu",
+        "src/gpu/cuda/cuda_aq_kernels.cu",
+        "src/gpu/cuda/cuda_aq_resident_kernels.cu",
+        "src/gpu/cuda/cuda_butteraugli_kernels.cu",
+        "src/gpu/cuda/cuda_coefficient_order_kernels.cu",
+        "src/gpu/cuda/cuda_compact_ac_kernels.cu",
+        "src/gpu/cuda/cuda_dc_processing_kernels.cu",
+        "src/gpu/cuda/cuda_direct_ac_pack_kernels.cu",
+        "src/gpu/cuda/cuda_kernels.cu",
+        "src/gpu/cuda/cuda_sparse_ac_kernels.cu",
+    ],
+    copts = CUDA_COPTS,
+    deps = [":headers"],
+)
+
+cc_library(
+    name = "cuda",
+    srcs = [
+        "src/gpu/cuda/cuda_ac_strategy.cpp",
+        "src/gpu/cuda/cuda_ac_tokenization.cpp",
+        "src/gpu/cuda/cuda_aq.cpp",
+        "src/gpu/cuda/cuda_aq_exact.cpp",
+        "src/gpu/cuda/cuda_aq_resident.cpp",
+        "src/gpu/cuda/cuda_backend.cpp",
+        "src/gpu/cuda/cuda_butteraugli.cpp",
+        "src/gpu/cuda/cuda_input_preparation.cpp",
+        "src/gpu/cuda/cuda_primitives.cpp",
+        "src/gpu/cuda/cuda_profiling.cpp",
+    ],
+    copts = CXX_COPTS,
+    deps = [
+        ":cuda_kernels",
+        ":gpu",
+        "@cuda//:cuda_runtime_static",
+    ],
+)
+
+cc_library(
+    name = "codestream",
+    srcs = [
+        "src/codestream/ac_group.cpp",
+        "src/codestream/ans.cpp",
+        "src/codestream/batch_workflow.cpp",
+        "src/codestream/bit_writer.cpp",
+        "src/codestream/block_context_map.cpp",
+        "src/codestream/coefficient_order.cpp",
+        "src/codestream/context_map.cpp",
+        "src/codestream/cpu_workflow_storage_plan.cpp",
+        "src/codestream/cuda_workflow_storage_plan.cpp",
+        "src/codestream/entropy.cpp",
+        "src/codestream/entropy_storage_plan.cpp",
+        "src/codestream/headers.cpp",
+        "src/codestream/huffman.cpp",
+        "src/codestream/modular/frame_encoder.cpp",
+        "src/codestream/modular/public.cpp",
+        "src/codestream/modular/search.cpp",
+        "src/codestream/modular/storage_plan.cpp",
+        "src/codestream/modular/stream_encoder.cpp",
+        "src/codestream/modular/stream_plan.cpp",
+        "src/codestream/modular/tokenization.cpp",
+        "src/codestream/modular/tree_codec.cpp",
+        "src/codestream/modular/workflow.cpp",
+        "src/codestream/rate_control.cpp",
+        "src/codestream/sections.cpp",
+        "src/codestream/serializer_storage_plan.cpp",
+        "src/codestream/token_storage_plan.cpp",
+        "src/codestream/vardct/dc_context_tree.cpp",
+        "src/codestream/vardct/dc_group.cpp",
+        "src/codestream/vardct/encoder.cpp",
+        "src/codestream/vardct/headers.cpp",
+        "src/codestream/vardct/weighted_dc.cpp",
+        "src/codestream/workflow.cpp",
+        "src/codestream/workflow_storage_plan.cpp",
+    ],
+    copts = CXX_COPTS,
+    local_defines = ["GJXL_ENABLE_CUDA=1"],
+    deps = [":cuda"],
+)
+
+cc_library(
+    name = "gjxl",
+    srcs = [
+        "src/c_api/gjxl.cpp",
+        "src/c_api/image_conversion.cpp",
+    ],
     hdrs = ["include/gjxl/gjxl.h"],
-    includes = ["include"],
+    copts = CXX_COPTS,
+    deps = [":codestream"],
 )

@@ -16,7 +16,7 @@ Usage:
   bazelisk run //tools/benchmark:benchmark -- --codec=cujpegxl
   bazelisk run //tools/benchmark:benchmark -- --codec=nvjpeg --iterations=10
   bazelisk run //tools/benchmark:benchmark -- --codec=libjxl --effort=7
-  bazelisk run --config=gjxl //tools/benchmark:benchmark -- --codec=gjxl --effort=7
+  bazelisk run //tools/benchmark:benchmark -- --codec=gjxl --effort=7
   bazelisk run //tools/benchmark:benchmark -- --codec=cujpegxl --profile \\
       && nsys profile ./bazel-bin/tools/benchmark/encode_bench ...
 """
@@ -107,7 +107,7 @@ def parse_stats(output: str) -> BenchStats:
 
 
 def resolve_encode_bench(codec: str = "cujpegxl") -> pathlib.Path:
-    binary = {"libjxl": "rgb_bench", "gjxl": "gjxl_bench"}.get(codec, "encode_bench")
+    binary = "rgb_bench" if codec in ("libjxl", "gjxl") else "encode_bench"
     candidate = pathlib.Path(__file__).resolve().parent / binary
     if candidate.exists():
         return candidate
@@ -115,10 +115,6 @@ def resolve_encode_bench(codec: str = "cujpegxl") -> pathlib.Path:
         candidate = root / "bazel-bin" / "tools" / "benchmark" / binary
         if candidate.exists():
             return candidate
-    if codec == "gjxl":
-        raise FileNotFoundError(
-            f"{binary} binary not found; run the benchmark with `--config=gjxl`"
-        )
     raise FileNotFoundError(
         f"{binary} binary not found; build it with "
         f"`bazelisk build //tools/benchmark:{binary}`"
@@ -146,8 +142,8 @@ def build_command(bench: pathlib.Path, nv12_files: list[pathlib.Path], rung: cp.
                   quality: int = 90, effort: int = 7, pipeline_depth: int | None = None,
                   profile: bool = False) -> list[str]:
     if codec in ("libjxl", "gjxl"):
-        cmd = [str(bench), str(rung.width), str(rung.height), str(iterations), str(warmup),
-               str(distance), str(effort)]
+        cmd = [str(bench), codec, str(rung.width), str(rung.height), str(iterations),
+               str(warmup), str(distance), str(effort)]
         if codec == "gjxl":
             cmd.append(str(device))
         return [*cmd, *map(str, nv12_files)]
