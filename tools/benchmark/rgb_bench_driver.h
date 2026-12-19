@@ -5,8 +5,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 enum class RgbCodec : std::uint8_t { LIBJXL, GJXL };
 
@@ -16,13 +19,16 @@ struct RgbBenchArgs {
     std::uint32_t height;
     std::int32_t iterations;
     std::int32_t warmup;
-    float distance;
+    double distance;
     std::int32_t effort;
     std::int32_t device;
+    std::optional<std::string> dataset;
+    std::optional<std::string> output;
     std::vector<std::string> files;
 };
 
 RgbBenchArgs parse_rgb_bench_args(int argc, char** argv);
 
-int run_rgb_bench(const RgbBenchArgs& args,
+// Writes the run document with `metadata` completed by the dataset.
+int run_rgb_bench(const RgbBenchArgs& args, nlohmann::json metadata,
                   const std::function<std::size_t(const std::vector<std::uint8_t>&)>& encode);

@@ -19,6 +19,9 @@
 // window as the time per frame: from the completion of the last warmup frame to
 // the completion of the last frame.
 //
+// Each run also writes its run document (tools/metadata/run_metadata.h) with one
+// row of the statistics printed in the report.
+//
 // For cujpegxl the tool additionally supports a --profile mode intended for
 // capture under NVIDIA Nsight Systems (nsys) or Nsight Compute (ncu): it
 // defaults iterations to 1, emits an NVTX range around every encode (also
@@ -38,12 +41,14 @@
 #include <ctime>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
+#include <nlohmann/json.hpp>
 
 #include "src/device_support.h"
 #include "src/frame_encoder.h"
@@ -51,6 +56,7 @@
 #include "src/worker_pool.h"
 #include "tools/benchmark/benchmark_stats.h"
 #include "tools/benchmark/nvjpeg_encoder.h"
+#include "tools/metadata/run_metadata.h"
 
 namespace {
 
@@ -73,6 +79,9 @@ constexpr const char* USAGE =
     "  --pipeline-depth=N          cujpegxl frames in flight (default 4).\n"
     "  --quality=N                 nvJPEG quality 1..100 (default 90).\n"
     "  --device=N                  CUDA device ordinal (default 0).\n"
+    "  --dataset=NAME              Dataset name recorded in the run document.\n"
+    "  --output=PATH               Run document path (default:\n"
+    "                              encode_bench-<UTC time>.json).\n"
     "  --profile                   cujpegxl only: defaults iterations to 1 (unless\n"
     "                              --iterations is given explicitly), wraps each\n"
     "                              encode in an NVTX range for nsys/ncu capture, and\n"
@@ -85,12 +94,14 @@ struct Args {
     std::uint32_t height{0};
     int iterations{5};
     int warmup{1};
-    float distance{1.0f};
+    double distance{1.0};
     std::size_t pipeline_depth{4};
     int quality{90};
     int device{0};
     bool profile{false};
     bool iterations_explicit{false};
+    std::optional<std::string> dataset;
+    std::optional<std::string> output;
     std::vector<std::string> files;
 };
 
@@ -120,10 +131,10 @@ bool parse_long(const char* s, long* out) {
     return true;
 }
 
-bool parse_float(const char* s, float* out) {
+bool parse_double(const char* s, double* out) {
     errno = 0;
     char* end = nullptr;
-    float v = std::strtof(s, &end);
+    double v = std::strtod(s, &end);
     if (errno != 0 || end == s || *end != '\0') {
         return false;
     }
@@ -181,8 +192,8 @@ Args parse_args(int argc, char** argv) {
             }
             a.warmup = static_cast<int>(v);
         } else if (starts_with(arg, "--distance")) {
-            float v{0.0f};
-            if (!parse_float(take_value(argc, argv, i, arg).c_str(), &v)) {
+            double v{0.0};
+            if (!parse_double(take_value(argc, argv, i, arg).c_str(), &v)) {
                 die("--distance requires a number");
             }
             a.distance = v;
@@ -204,6 +215,10 @@ Args parse_args(int argc, char** argv) {
                 die("--device requires an integer");
             }
             a.device = static_cast<int>(v);
+        } else if (starts_with(arg, "--dataset")) {
+            a.dataset = take_value(argc, argv, i, arg);
+        } else if (starts_with(arg, "--output")) {
+            a.output = take_value(argc, argv, i, arg);
         } else if (arg == "--profile") {
             a.profile = true;
         } else if (starts_with(arg, "--")) {
@@ -316,7 +331,7 @@ int run(int argc, char** argv) {
     if (args.profile && !args.iterations_explicit) {
         args.iterations = 1;
     }
-    if (args.codec == "cujpegxl" && (!(args.distance > 0.0f) || !std::isfinite(args.distance))) {
+    if (args.codec == "cujpegxl" && (!(args.distance > 0.0) || !std::isfinite(args.distance))) {
         die("--distance must be a positive finite number");
     }
     if (args.codec == "nvjpeg" && (args.quality < 1 || args.quality > 100)) {
@@ -325,6 +340,12 @@ int run(int argc, char** argv) {
 
     check_cuda(cudaSetDevice(args.device), "cudaSetDevice");
     check_cuda(cudaDeviceSynchronize(), "warmup sync");
+
+    nlohmann::json metadata =
+        cujpegxl::tools::run_metadata("encode_bench", std::vector<std::string>(argv, argv + argc));
+    metadata["gpu"] = cujpegxl::tools::gpu_metadata(args.device);
+    metadata["libraries"]["nvjpeg"] = cujpegxl::tools::nvjpeg_version();
+    metadata["dataset"] = cujpegxl::tools::dataset_metadata(args.dataset, args.files);
 
     std::vector<BenchImage> images{};
     images.reserve(args.files.size());
@@ -351,8 +372,9 @@ int run(int argc, char** argv) {
         if (device.support != cujpegxl::DeviceSupport::SUPPORTED) {
             die("unsupported device");
         }
-        cujpegxl::FrameEncoder encoder{args.device, device.arch, cujpegxl::default_worker_threads(),
-                                       depth};
+        const std::size_t worker_threads{cujpegxl::default_worker_threads()};
+        metadata["threads"] = worker_threads;
+        cujpegxl::FrameEncoder encoder{args.device, device.arch, worker_threads, depth};
         // Per slot of frames in flight: output buffer, NVTX range.
         std::vector<std::vector<std::uint8_t>> outputs(
             depth, std::vector<std::uint8_t>(cujpegxl::max_encoded_size(args.width, args.height)));
@@ -405,8 +427,8 @@ int run(int argc, char** argv) {
                                              .height = args.height,
                                              .planes = {img.d_luma, img.d_chroma},
                                              .pitches = {args.width, args.width}};
-            if (!encoder.submit(image, nullptr, nullptr, args.distance, outputs[f % depth].data(),
-                                outputs[f % depth].size())) {
+            if (!encoder.submit(image, nullptr, nullptr, static_cast<float>(args.distance),
+                                outputs[f % depth].data(), outputs[f % depth].size())) {
                 die("cujpegxl submit failed");
             }
         }
@@ -447,14 +469,26 @@ int run(int argc, char** argv) {
         }
     }
 
-    benchmark_stats::print_stats(times_us, args.codec);
-    if (!latencies_us.empty()) {
-        std::printf("  latency:    mean %.0f   p50 %.0f   max %.0f\n",
-                    benchmark_stats::mean_of(latencies_us),
-                    benchmark_stats::percentile_of(latencies_us, 0.50),
-                    *std::max_element(latencies_us.begin(), latencies_us.end()));
-        std::printf("  cpu:        %.0f   (process CPU time per frame)\n",
-                    window_cpu_us / static_cast<double>(latencies_us.size()));
+    const benchmark_stats::Stats stats{benchmark_stats::compute_stats(times_us)};
+    benchmark_stats::print_stats(stats, args.codec);
+    nlohmann::json row = benchmark_stats::bench_row(
+        args.codec, args.width, args.height, images.size(), args.iterations, args.warmup, stats);
+    if (args.codec == "cujpegxl") {
+        const double latency_mean_us{benchmark_stats::mean_of(latencies_us)};
+        const double latency_p50_us{benchmark_stats::percentile_of(latencies_us, 0.50)};
+        const double latency_max_us{*std::max_element(latencies_us.begin(), latencies_us.end())};
+        const double cpu_us_per_frame{window_cpu_us / static_cast<double>(latencies_us.size())};
+        std::printf("  latency:    mean %.0f   p50 %.0f   max %.0f\n", latency_mean_us,
+                    latency_p50_us, latency_max_us);
+        std::printf("  cpu:        %.0f   (process CPU time per frame)\n", cpu_us_per_frame);
+        row.update({{"distance", args.distance},
+                    {"pipeline_depth", args.pipeline_depth},
+                    {"latency_mean_us", latency_mean_us},
+                    {"latency_p50_us", latency_p50_us},
+                    {"latency_max_us", latency_max_us},
+                    {"cpu_us_per_frame", cpu_us_per_frame}});
+    } else {
+        row["quality"] = args.quality;
     }
 
     if (args.profile) {
@@ -472,6 +506,8 @@ int run(int argc, char** argv) {
     for (BenchImage& img : images) {
         free_image(img);
     }
+    cujpegxl::tools::write_run_document(
+        {{"metadata", metadata}, {"rows", nlohmann::json::array({row})}}, args.output);
     return 0;
 }
 

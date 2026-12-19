@@ -59,7 +59,7 @@ class Record:
 def load_records(path):
     records = []
     with open(path, encoding="utf-8") as handle:
-        for entry in json.load(handle):
+        for entry in json.load(handle)["rows"]:
             records.append(
                 Record(
                     codec=entry["codec"],

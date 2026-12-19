@@ -8,10 +8,14 @@
 #include <vector>
 
 #include <gjxl/gjxl.h>
+#include <gjxl/source_commit.h>
 #include <jxl/encode.h>
 #include <jxl/thread_parallel_runner.h>
+#include <nlohmann/json.hpp>
 
 #include "tools/benchmark/rgb_bench_driver.h"
+#include "tools/metadata/libjxl_version.h"
+#include "tools/metadata/run_metadata.h"
 
 namespace {
 
@@ -20,7 +24,7 @@ public:
     explicit LibjxlEncoder(const RgbBenchArgs& args)
         : width_{args.width},
           height_{args.height},
-          distance_{args.distance},
+          distance_{static_cast<float>(args.distance)},
           effort_{args.effort},
           encoder_{JxlEncoderCreate(nullptr), JxlEncoderDestroy},
           runner_{JxlThreadParallelRunnerCreate(nullptr,
@@ -123,7 +127,7 @@ public:
         if (gjxl_encoder_options_init(&encoder_options_, sizeof(encoder_options_)) != GJXL_OK) {
             fail("encoder options initialization");
         }
-        encoder_options_.distance = args.distance;
+        encoder_options_.distance = static_cast<float>(args.distance);
         encoder_options_.effort = args.effort;
     }
 
@@ -162,10 +166,16 @@ private:
 
 int main(int argc, char** argv) {
     const RgbBenchArgs args{parse_rgb_bench_args(argc, argv)};
+    nlohmann::json metadata =
+        cujpegxl::tools::run_metadata("rgb_bench", std::vector<std::string>(argv, argv + argc));
+    metadata["libraries"]["libjxl"] = cujpegxl::tools::libjxl_version();
+    metadata["libraries"]["gjxl"] = GJXL_SOURCE_COMMIT;
     if (args.codec == RgbCodec::GJXL) {
         GjxlEncoder encoder{args};
-        return run_rgb_bench(args, [&](const auto& rgb) { return encoder.encode(rgb); });
+        metadata["gpu"] = cujpegxl::tools::gpu_metadata(args.device);
+        return run_rgb_bench(args, metadata, [&](const auto& rgb) { return encoder.encode(rgb); });
     }
+    metadata["threads"] = JxlThreadParallelRunnerDefaultNumWorkerThreads();
     LibjxlEncoder encoder{args};
-    return run_rgb_bench(args, [&](const auto& rgb) { return encoder.encode(rgb); });
+    return run_rgb_bench(args, metadata, [&](const auto& rgb) { return encoder.encode(rgb); });
 }

@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <nvjpeg.h>
@@ -56,6 +57,9 @@ private:
     nvjpegEncoderParams_t params_{nullptr};
     std::vector<std::uint8_t> buffer_{};
 };
+
+// The linked nvJPEG's version, "major.minor.patch".
+std::string nvjpeg_version();
 
 }  // namespace cujpegxl::tools
 

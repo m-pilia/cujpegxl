@@ -1,0 +1,102 @@
+# Copyright (c) 2026 Martino Pilia
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("@cujpegxl_version//:version.bzl", "VERSION")
+load("@nanobind_bazel//:build_defs.bzl", "nanobind_extension")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_cuda//cuda:defs.bzl", "cuda_library")
+load("@rules_python//python:defs.bzl", "py_library")
+
+package(default_visibility = ["//visibility:public"])
+
+config_setting(
+    name = "stamped",
+    values = {"stamp": "1"},
+)
+
+# The only stamped action, so that a change of the workspace status relinks the
+# tools without rebuilding anything else.
+genrule(
+    name = "build_stamp_cc",
+    outs = ["build_stamp.cc"],
+    cmd = "$(location write_build_stamp.sh) " + select({
+        ":stamped": "bazel-out/stable-status.txt",
+        "//conditions:default": "/dev/null",
+    }) + " > $@",
+    stamp = -1,
+    tools = ["write_build_stamp.sh"],
+)
+
+cc_library(
+    name = "build_stamp",
+    srcs = [":build_stamp_cc"],
+    hdrs = ["build_stamp.h"],
+)
+
+cc_library(
+    name = "sha256",
+    srcs = ["sha256.cc"],
+    hdrs = ["sha256.h"],
+)
+
+cc_test(
+    name = "sha256_test",
+    size = "small",
+    srcs = ["sha256_test.cc"],
+    deps = [
+        ":sha256",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cuda_library(
+    name = "gpu_info",
+    srcs = ["gpu_info.cu"],
+    hdrs = ["gpu_info.h"],
+    deps = ["//toolchains/cuda:archs_check"],
+)
+
+cc_library(
+    name = "run_metadata",
+    srcs = ["run_metadata.cc"],
+    hdrs = ["run_metadata.h"],
+    local_defines = ["CUJPEGXL_VERSION=\\\"{}\\\"".format(VERSION)],
+    deps = [
+        ":build_stamp",
+        ":gpu_info",
+        ":sha256",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "run_metadata_test",
+    size = "small",
+    srcs = ["run_metadata_test.cc"],
+    deps = [
+        ":run_metadata",
+        ":sha256",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "libjxl_version",
+    srcs = ["libjxl_version.cc"],
+    hdrs = ["libjxl_version.h"],
+    deps = ["@libjxl//lib:jpegxl"],
+)
+
+nanobind_extension(
+    name = "pyrunmetadata",
+    srcs = ["pyrunmetadata.cc"],
+    deps = [":run_metadata"],
+)
+
+py_library(
+    name = "run_document",
+    srcs = ["run_document.py"],
+    imports = ["."],
+    deps = [":pyrunmetadata"],
+)

@@ -125,4 +125,14 @@ JpegView NvjpegEncoder::encode(const DevicePlanarYuv& yuv) {
     return JpegView{buffer_.data(), length};
 }
 
+std::string nvjpeg_version() {
+    int major{0};
+    int minor{0};
+    int patch{0};
+    check_nvjpeg(nvjpegGetProperty(MAJOR_VERSION, &major), "nvjpegGetProperty");
+    check_nvjpeg(nvjpegGetProperty(MINOR_VERSION, &minor), "nvjpegGetProperty");
+    check_nvjpeg(nvjpegGetProperty(PATCH_LEVEL, &patch), "nvjpegGetProperty");
+    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+}
+
 }  // namespace cujpegxl::tools

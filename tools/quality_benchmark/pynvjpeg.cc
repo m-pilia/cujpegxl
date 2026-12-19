@@ -4,6 +4,7 @@
 // Python.h must precede the standard headers.
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -38,4 +39,5 @@ nb::bytes encode_jpeg(const nb::ndarray<const std::uint8_t, nb::c_contig, nb::de
 NB_MODULE(pynvjpeg, m) {
     m.doc() = "nvJPEG encoder binding for the quality benchmark";
     m.def("encode", &encode_jpeg, "nv12"_a, "width"_a, "height"_a, "quality"_a, "device"_a = 0);
+    m.def("version", &cujpegxl::tools::nvjpeg_version);
 }

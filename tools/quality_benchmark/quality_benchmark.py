@@ -26,6 +26,10 @@ being encoded here.
 
 Encoding and the GPU metrics (butteraugli, ssimulacra2, PSNR) run in the main
 process; loading the frames and decoding run in --jobs worker processes.
+
+The rows go to a run document (tools/metadata/run_metadata.h). With
+--cached-input, its metadata also holds the cached document's metadata, the
+provenance of the reused rows.
 """
 
 from __future__ import annotations
@@ -39,7 +43,6 @@ import json
 import multiprocessing
 import os
 import pathlib
-import sys
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -52,6 +55,7 @@ import jxl_dir
 import pygpumetrics
 import pylibjxl
 import pynvjpeg
+import run_document
 
 RESOLUTIONS = ("1080p", "2160p")
 
@@ -296,10 +300,12 @@ def bench_images(
 
 
 def load_cached_rows(
-    path: pathlib.Path, frames: list[pathlib.Path], cfg: BenchConfig, resolution: str
+    path: pathlib.Path, rows: list[dict], frames: list[pathlib.Path], cfg: BenchConfig,
+    resolution: str
 ) -> dict[tuple[str, str, str, str], Row]:
+    """Index the reference `rows` of the run document at `path`."""
     cache: dict[tuple[str, str, str, str], Row] = {}
-    for raw in json.loads(path.read_text()):
+    for raw in rows:
         if raw["codec"] == "cujpegxl":
             continue
         if "resolution" not in raw:
@@ -375,13 +381,13 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=pathlib.Path,
         default=None,
-        help="Write the results as JSON to this path.",
+        help="Run document path (default: quality_benchmark-<UTC time>.json).",
     )
     parser.add_argument(
         "--cached-input",
         type=pathlib.Path,
         default=None,
-        help="JSON file previously written with --output; reuse its libjxl and "
+        help="Run document previously written by this tool; reuse its libjxl and "
         "nvJPEG rows (must cover the requested images, distances, and "
         "qualities) and only recompute cujpegxl.",
     )
@@ -406,11 +412,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     rung = cp.rung_by_name(args.resolution)
     frames = cp.data_frames(args.data_dir)
-    cached = (
-        load_cached_rows(args.cached_input, frames, cfg, rung.name)
-        if args.cached_input is not None
-        else None
-    )
+    metadata = run_document.run_metadata("quality_benchmark")
+    metadata["gpu"] = run_document.gpu_metadata(cfg.device)
+    metadata["threads"] = args.jobs
+    metadata["libraries"].update(libjxl=pylibjxl.version(), nvjpeg=pynvjpeg.version())
+    metadata["dataset"] = run_document.dataset_metadata(args.data_dir, frames)
+    cached = None
+    if args.cached_input is not None:
+        cached_document = json.loads(args.cached_input.read_text())
+        cached = load_cached_rows(args.cached_input, cached_document["rows"], frames, cfg,
+                                  rung.name)
+        metadata["cached_input"] = {**run_document.file_manifest([args.cached_input])[0],
+                                    "metadata": cached_document["metadata"]}
     encode_cujpegxl = (
         file_cujpegxl(args.jxl_dir, frames, rung, cfg.distances)
         if args.jxl_dir is not None
@@ -421,11 +434,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(_format_table(all_rows))
 
-    if args.output is not None:
-        args.output.write_text(
-            json.dumps([r.as_dict() for r in all_rows], indent=2) + "\n"
-        )
-        print(f"\nwrote {args.output}", file=sys.stderr)
+    run_document.write({"metadata": metadata, "rows": [r.as_dict() for r in all_rows]},
+                       args.output)
     return 0
 
 

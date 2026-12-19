@@ -7,6 +7,7 @@
 // Python.h must precede the standard headers.
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
 
 #include <array>
 #include <cstddef>
@@ -20,6 +21,8 @@
 #include <jxl/encode.h>
 #include <jxl/thread_parallel_runner.h>
 #include <jxl/types.h>
+
+#include "tools/metadata/libjxl_version.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -182,4 +185,5 @@ NB_MODULE(pylibjxl, m) {
     m.doc() = "libjxl encode/decode for the quality benchmark";
     m.def("encode", &encode_jxl, "rgb"_a, "distance"_a = 1.0f);
     m.def("decode", &decode_jxl, "data"_a);
+    m.def("version", &cujpegxl::tools::libjxl_version);
 }

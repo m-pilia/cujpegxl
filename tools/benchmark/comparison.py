@@ -12,33 +12,35 @@ Current quality settings:
 from __future__ import annotations
 
 import argparse
-import json
 import pathlib
-import sys
 import tempfile
 
 import benchmark as bm
 import corpus_prep as cp
+import run_document
 
 # (nvJPEG quality, comparable cujpegxl distance); see the module docstring.
 DEFAULT_PAIRS: tuple[tuple[int, float], ...] = ((90, 1.0), (80, 1.5))
 
 
-def run_comparison(pairs: tuple[tuple[int, float], ...], *, data_dir: pathlib.Path, rung: cp.Rung,
-                   iterations: int, warmup: int, device: int) -> list[tuple[bm.BenchStats,
-                                                                            bm.BenchStats]]:
+def run_comparison(pairs: tuple[tuple[int, float], ...], *, frames: list[pathlib.Path],
+                   dataset: str, rung: cp.Rung, iterations: int, warmup: int,
+                   device: int) -> list[tuple[dict, dict]]:
+    """Return the nvJPEG and cujpegxl run documents of each pair."""
     bench = bm.resolve_encode_bench()
-    frames = cp.data_frames(data_dir)
 
-    results: list[tuple[bm.BenchStats, bm.BenchStats]] = []
+    results: list[tuple[dict, dict]] = []
     with tempfile.TemporaryDirectory() as tmp:
         nv12_files = bm.generate_corpus(frames, rung, pathlib.Path(tmp))
         for quality, distance in pairs:
             nvjpeg = bm.benchmark_codec(bench, nv12_files, rung, codec="nvjpeg",
                                         iterations=iterations, warmup=warmup, device=device,
+                                        dataset=dataset, output=pathlib.Path(tmp) / "nvjpeg.json",
                                         quality=quality)
             cujpegxl = bm.benchmark_codec(bench, nv12_files, rung, codec="cujpegxl",
                                           iterations=iterations, warmup=warmup, device=device,
+                                          dataset=dataset,
+                                          output=pathlib.Path(tmp) / "cujpegxl.json",
                                           distance=distance)
             results.append((nvjpeg, cujpegxl))
     return results
@@ -89,24 +91,29 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=pathlib.Path,
         default=None,
-        help="Write the results as JSON to this path.",
+        help="Run document path (default: comparison-<UTC time>.json).",
     )
     args = parser.parse_args(argv)
 
     rung = cp.rung_by_name(args.rung)
-    results = run_comparison(DEFAULT_PAIRS, data_dir=args.data_dir, rung=rung,
-                             iterations=args.iterations, warmup=args.warmup, device=args.device)
+    frames = cp.data_frames(args.data_dir)
+    metadata = run_document.run_metadata("comparison")
+    metadata["dataset"] = run_document.dataset_metadata(args.data_dir, frames)
+    documents = run_comparison(DEFAULT_PAIRS, frames=frames, dataset=metadata["dataset"]["name"],
+                               rung=rung, iterations=args.iterations, warmup=args.warmup,
+                               device=args.device)
+    results = [(bm.BenchStats.from_row(nvjpeg["rows"][0]),
+                bm.BenchStats.from_row(cujpegxl["rows"][0])) for nvjpeg, cujpegxl in documents]
 
     print(_format_table(results))
 
-    if args.output is not None:
-        payload = [
-            {"nvjpeg": nvjpeg.as_dict(), "cujpegxl": cujpegxl.as_dict(),
-             "speedup_cujpegxl_over_nvjpeg": nvjpeg.mean_us / cujpegxl.mean_us}
-            for nvjpeg, cujpegxl in results
-        ]
-        args.output.write_text(json.dumps(payload, indent=2) + "\n")
-        print(f"\nwrote {args.output}", file=sys.stderr)
+    metadata["children"] = [document["metadata"] for pair in documents for document in pair]
+    rows = [
+        {"nvjpeg": nvjpeg.as_dict(), "cujpegxl": cujpegxl.as_dict(),
+         "speedup_cujpegxl_over_nvjpeg": nvjpeg.mean_us / cujpegxl.mean_us}
+        for nvjpeg, cujpegxl in results
+    ]
+    run_document.write({"metadata": metadata, "rows": rows}, args.output)
     return 0
 
 

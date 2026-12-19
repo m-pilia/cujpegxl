@@ -104,6 +104,7 @@ nanobind_extension(
     srcs = ["pylibjxl.cc"],
     visibility = ["//visibility:public"],
     deps = [
+        "//tools/metadata:libjxl_version",
         "@libjxl//lib:jpegxl",
         "@libjxl//lib:jpegxl_threads",
     ],
@@ -138,6 +139,7 @@ py_library(
         "//python:cujpegxl",
         "//tools/corpus:corpus_prep_lib",
         "//tools/corpus:jxl_dir_lib",
+        "//tools/metadata:run_document",
         requirement("numpy"),
         requirement("pillow"),
     ],

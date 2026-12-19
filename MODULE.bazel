@@ -79,6 +79,7 @@ bazel_dep(name = "nanobind_bazel", version = "3.1.0.bcr.1", dev_dependency = Tru
 bazel_dep(name = "toolchains_llvm", version = "1.13.0", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.0", dev_dependency = True)
 bazel_dep(name = "aspect_rules_lint", version = "2.7.2", dev_dependency = True)
+bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.3", dev_dependency = True)
 
 # aspect_rules_lint pulls rules_buf -> gazelle -> rules_go@0.42.0, whose
 # go_toolchain registration references the CcInfo symbol removed in our pinned
@@ -121,17 +122,23 @@ http_archive(
     urls = ["https://github.com/libjxl/libjxl/archive/refs/tags/v0.13.0.tar.gz"],
 )
 
+GJXL_COMMIT = "d3734bac27993a6ee939232e36fb1afbc965bfc7"
+
 http_archive(
     name = "gjxl",
     build_file = "//third_party:gjxl/gjxl.BUILD.bazel",
+    # gjxl has no version API; the run metadata records the pinned commit.
+    patch_cmds = [
+        "printf '#define GJXL_SOURCE_COMMIT \"%s\"\\n' > include/gjxl/source_commit.h" % GJXL_COMMIT,
+    ],
     patches = [
         "//third_party:gjxl/clang-cuda-host-minmax.patch",
         "//third_party:gjxl/storage-toolchain-check.patch",
     ],
     patch_strip = 1,
     sha256 = "a91f9d789e090c7f3bca285d1f10623bc078e38a862ccc15fe3fddbc198f82a1",
-    strip_prefix = "gjxl-d3734bac27993a6ee939232e36fb1afbc965bfc7",
-    urls = ["https://github.com/yunho-c/gjxl/archive/d3734bac27993a6ee939232e36fb1afbc965bfc7.tar.gz"],
+    strip_prefix = "gjxl-" + GJXL_COMMIT,
+    urls = ["https://github.com/yunho-c/gjxl/archive/%s.tar.gz" % GJXL_COMMIT],
 )
 
 PYTHON_VERSION = "3.12"

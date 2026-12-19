@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "tools/benchmark/benchmark_stats.h"
+#include "tools/metadata/run_metadata.h"
 
 namespace {
 
@@ -32,11 +33,11 @@ long parse_integer(const char* value, const char* name) {
     return result;
 }
 
-float parse_distance(const char* value) {
+double parse_distance(const char* value) {
     errno = 0;
     char* end{nullptr};
-    const float distance{std::strtof(value, &end)};
-    if (errno != 0 || end == value || *end != '\0' || !(distance > 0.0f) ||
+    const double distance{std::strtod(value, &end)};
+    if (errno != 0 || end == value || *end != '\0' || !(distance > 0.0) ||
         !std::isfinite(distance)) {
         die(std::string("invalid distance: ") + value);
     }
@@ -74,24 +75,38 @@ std::vector<std::uint8_t> load_rgb(const std::string& path, std::size_t expected
 
 RgbBenchArgs parse_rgb_bench_args(int argc, char** argv) {
     constexpr const char* USAGE{
-        "usage: libjxl|gjxl WIDTH HEIGHT ITERATIONS WARMUP DISTANCE EFFORT [DEVICE (gjxl only)] "
-        "FILE.rgb [...]"};
-    if (argc < 2) {
+        "usage: [--dataset=NAME] [--output=PATH] libjxl|gjxl WIDTH HEIGHT ITERATIONS WARMUP "
+        "DISTANCE EFFORT [DEVICE (gjxl only)] FILE.rgb [...]\n"
+        "The run document goes to --output (default: rgb_bench-<UTC time>.json)."};
+    std::optional<std::string> dataset;
+    std::optional<std::string> output;
+    std::vector<char*> positional;
+    for (int i{1}; i < argc; ++i) {
+        const std::string_view arg{argv[i]};
+        if (arg.rfind("--dataset=", 0) == 0) {
+            dataset = std::string{arg.substr(arg.find('=') + 1)};
+        } else if (arg.rfind("--output=", 0) == 0) {
+            output = std::string{arg.substr(arg.find('=') + 1)};
+        } else {
+            positional.push_back(argv[i]);
+        }
+    }
+    if (positional.empty()) {
         die(USAGE);
     }
-    const RgbCodec codec{parse_codec(argv[1])};
+    const RgbCodec codec{parse_codec(positional[0])};
     const bool has_device{codec == RgbCodec::GJXL};
-    const int first_file{has_device ? 9 : 8};
-    if (argc <= first_file) {
+    const std::size_t first_file{has_device ? 8u : 7u};
+    if (positional.size() <= first_file) {
         die(USAGE);
     }
-    const long width{parse_integer(argv[2], "width")};
-    const long height{parse_integer(argv[3], "height")};
-    const long iterations{parse_integer(argv[4], "iterations")};
-    const long warmup{parse_integer(argv[5], "warmup")};
-    const float distance{parse_distance(argv[6])};
-    const long effort{parse_integer(argv[7], "effort")};
-    const long device{has_device ? parse_integer(argv[8], "device") : 0};
+    const long width{parse_integer(positional[1], "width")};
+    const long height{parse_integer(positional[2], "height")};
+    const long iterations{parse_integer(positional[3], "iterations")};
+    const long warmup{parse_integer(positional[4], "warmup")};
+    const double distance{parse_distance(positional[5])};
+    const long effort{parse_integer(positional[6], "effort")};
+    const long device{has_device ? parse_integer(positional[7], "device") : 0};
     if (width < 1 || width > std::numeric_limits<std::uint32_t>::max() || height < 1 ||
         height > std::numeric_limits<std::uint32_t>::max() || iterations < 1 ||
         iterations > std::numeric_limits<std::int32_t>::max() || warmup < 0 ||
@@ -110,13 +125,16 @@ RgbBenchArgs parse_rgb_bench_args(int argc, char** argv) {
         .distance = distance,
         .effort = static_cast<std::int32_t>(effort),
         .device = static_cast<std::int32_t>(device),
-        .files = {argv + first_file, argv + argc},
+        .dataset = dataset,
+        .output = output,
+        .files = {positional.begin() + static_cast<std::ptrdiff_t>(first_file), positional.end()},
     };
 }
 
-int run_rgb_bench(const RgbBenchArgs& args,
+int run_rgb_bench(const RgbBenchArgs& args, nlohmann::json metadata,
                   const std::function<std::size_t(const std::vector<std::uint8_t>&)>& encode) {
     const std::string_view codec{codec_name(args.codec)};
+    metadata["dataset"] = cujpegxl::tools::dataset_metadata(args.dataset, args.files);
     const std::size_t expected_size{static_cast<std::size_t>(args.width) * args.height * 3};
     std::vector<std::vector<std::uint8_t>> images;
     images.reserve(args.files.size());
@@ -152,6 +170,12 @@ int run_rgb_bench(const RgbBenchArgs& args,
                      static_cast<int>(codec.size()), codec.data(), i + 1, args.iterations,
                      elapsed_us, encoded_size);
     }
-    benchmark_stats::print_stats(times_us, codec);
+    const benchmark_stats::Stats stats{benchmark_stats::compute_stats(times_us)};
+    benchmark_stats::print_stats(stats, codec);
+    nlohmann::json row = benchmark_stats::bench_row(codec, args.width, args.height, images.size(),
+                                                    args.iterations, args.warmup, stats);
+    row.update({{"distance", args.distance}, {"effort", args.effort}});
+    cujpegxl::tools::write_run_document(
+        {{"metadata", metadata}, {"rows", nlohmann::json::array({row})}}, args.output);
     return 0;
 }

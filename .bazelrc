@@ -37,6 +37,10 @@ build:jetson_jp72 --@rules_cuda//cuda:version=13.2.1
 
 test --test_output=errors
 
+# Records the commit and source tree hash in the tools' run metadata.
+build:stamp --stamp
+build:stamp --workspace_status_command=tools/metadata/workspace_status.sh
+
 build:asan --features=asan
 build:asan --copt=-O1
 build:asan --copt=-fno-omit-frame-pointer

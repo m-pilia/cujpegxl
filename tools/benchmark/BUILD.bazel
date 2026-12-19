@@ -12,13 +12,18 @@ cc_library(
     name = "benchmark_stats",
     srcs = ["benchmark_stats.cc"],
     hdrs = ["benchmark_stats.h"],
+    deps = ["@nlohmann_json//:json"],
 )
 
 cc_library(
     name = "rgb_bench_driver",
     srcs = ["rgb_bench_driver.cc"],
     hdrs = ["rgb_bench_driver.h"],
-    deps = [":benchmark_stats"],
+    deps = [
+        ":benchmark_stats",
+        "//tools/metadata:run_metadata",
+        "@nlohmann_json//:json",
+    ],
 )
 
 cc_library(
@@ -45,7 +50,9 @@ cc_binary(
         "//src:frame_encoder",
         "//src:input_format",
         "//src:worker_pool",
+        "//tools/metadata:run_metadata",
         "@cuda//:nvtx_headers",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -88,9 +95,13 @@ cc_binary(
     tags = ["gpu"],
     deps = [
         ":rgb_bench_driver",
+        "//tools/metadata:libjxl_version",
+        "//tools/metadata:run_metadata",
         "@gjxl",
+        "@gjxl//:headers",
         "@libjxl//lib:jpegxl",
         "@libjxl//lib:jpegxl_threads",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -103,6 +114,7 @@ py_library(
     ],
     deps = [
         "//tools/corpus:corpus_prep_lib",
+        "//tools/metadata:run_document",
         requirement("numpy"),
         requirement("pillow"),
     ],

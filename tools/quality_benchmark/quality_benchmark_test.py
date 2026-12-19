@@ -8,7 +8,6 @@ The codec encode paths (cujpegxl, nvJPEG) are not driven here.
 
 from __future__ import annotations
 
-import json
 import pathlib
 import tempfile
 import unittest
@@ -156,25 +155,19 @@ def _row_dict(
 
 
 class LoadCachedRowsTest(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.tmp = pathlib.Path(self._tmp.name)
-        self.cfg = qb.BenchConfig(distances=(0.5,), qualities=(70,))
-        self.frames = [self.tmp / "a.png"]
+    CACHE_PATH = pathlib.Path("cache.json")
 
-    def _write_cache(self, rows: list[dict]) -> pathlib.Path:
-        cache_path = self.tmp / "cache.json"
-        cache_path.write_text(json.dumps(rows))
-        return cache_path
+    def setUp(self):
+        self.cfg = qb.BenchConfig(distances=(0.5,), qualities=(70,))
+        self.frames = [pathlib.Path("a.png")]
 
     def test_skips_cujpegxl_and_round_trips_fields(self):
-        cache_path = self._write_cache([
+        rows = [
             _row_dict("a.png", "cujpegxl", "d=0.5"),
             _row_dict("a.png", "libjxl", "d=0.5"),
             _row_dict("a.png", "nvjpeg", "q=70"),
-        ])
-        cache = qb.load_cached_rows(cache_path, self.frames, self.cfg, "2160p")
+        ]
+        cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "2160p")
         self.assertEqual(
             set(cache),
             {("2160p", "a.png", "libjxl", "d=0.5"), ("2160p", "a.png", "nvjpeg", "q=70")},
@@ -196,12 +189,12 @@ class LoadCachedRowsTest(unittest.TestCase):
         )
 
     def test_keys_on_resolution(self):
-        cache_path = self._write_cache([
+        rows = [
             _row_dict("a.png", "libjxl", "d=0.5"),
             _row_dict("a.png", "libjxl", "d=0.5", resolution="1080p"),
             _row_dict("a.png", "nvjpeg", "q=70", resolution="1080p"),
-        ])
-        cache = qb.load_cached_rows(cache_path, self.frames, self.cfg, "1080p")
+        ]
+        cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "1080p")
         self.assertEqual(
             set(cache),
             {
@@ -212,37 +205,35 @@ class LoadCachedRowsTest(unittest.TestCase):
         )
 
     def test_rejects_rows_without_resolution_field(self):
-        cache_path = self._write_cache([
+        rows = [
             _row_dict("a.png", "libjxl", "d=0.5", resolution=None),
             _row_dict("a.png", "nvjpeg", "q=70"),
-        ])
+        ]
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(cache_path, self.frames, self.cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "2160p")
         self.assertIn("no resolution field", str(ctx.exception))
         self.assertIn("a.png libjxl d=0.5", str(ctx.exception))
 
     def test_rejects_cache_missing_requested_entries(self):
-        cache_path = self._write_cache([
+        rows = [
             _row_dict("a.png", "libjxl", "d=0.5"),
             _row_dict("a.png", "nvjpeg", "q=70"),
-        ])
+        ]
         cfg = qb.BenchConfig(distances=(0.5, 1.0), qualities=(70,))
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(cache_path, self.frames, cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, cfg, "2160p")
         self.assertIn("d=1.0", str(ctx.exception))
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(
-                cache_path, [self.tmp / "b.png"], cfg, "2160p"
-            )
+            qb.load_cached_rows(self.CACHE_PATH, rows, [pathlib.Path("b.png")], cfg, "2160p")
         self.assertIn("b.png", str(ctx.exception))
 
     def test_rejects_cache_lacking_requested_resolution(self):
-        cache_path = self._write_cache([
+        rows = [
             _row_dict("a.png", "libjxl", "d=0.5"),
             _row_dict("a.png", "nvjpeg", "q=70", resolution="1080p"),
-        ])
+        ]
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(cache_path, self.frames, self.cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "2160p")
         self.assertIn("2160p a.png nvjpeg q=70", str(ctx.exception))
 
 
