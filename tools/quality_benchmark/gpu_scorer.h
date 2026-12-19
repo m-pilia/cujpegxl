@@ -23,7 +23,7 @@ struct Scores {
 
 // Scores interleaved 8-bit sRGB images (width * height * 3 bytes in host
 // memory) against one reference held on the GPU.
-// SSIMULACRA2 reproduces libjxl 0.11.2's tools/ssimulacra2 as computed on an
+// SSIMULACRA2 reproduces libjxl 0.13.0's tools/ssimulacra2 as computed on an
 // AVX2 host, up to the summation order of its error averages; butteraugli is
 // GpuButteraugli; PSNR is exact. Errors throw std::runtime_error.
 class GpuScorer {

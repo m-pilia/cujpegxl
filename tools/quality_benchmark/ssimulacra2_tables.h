@@ -10,7 +10,7 @@
 namespace cujpegxl::tools {
 
 // Coefficients of the recursive Gaussian of Charalampidis [2016], laid out as
-// libjxl 0.11.2's RecursiveGaussian: per term k of {1, 3, 5}, entry 4 * k + l
+// libjxl 0.13.0's RecursiveGaussian: per term k of {1, 3, 5}, entry 4 * k + l
 // of the mul_* tables is the multiplier of lane l in a 4-output step. Plain
 // arrays, since kernels index them and libstdc++'s checked std::array
 // accessors do not compile for the device.

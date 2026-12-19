@@ -15,7 +15,7 @@ namespace cujpegxl::tools {
 
 // Butteraugli distance of interleaved 8-bit sRGB images in device memory
 // (width * height * 3 bytes) to one reference held on the current device. It
-// reproduces libjxl 0.11.2's ButteraugliComparator, as computed on an AVX2
+// reproduces libjxl 0.13.0's ButteraugliComparator, as computed on an AVX2
 // host with intensity_target 255, of images linearized with the float sRGB
 // EOTF (std::pow). Errors throw std::runtime_error.
 class GpuButteraugli {

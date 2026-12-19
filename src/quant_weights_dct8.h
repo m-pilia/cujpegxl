@@ -6,7 +6,7 @@
 
 namespace cujpegxl {
 
-// libjxl 0.11.2 default DCT8 dequantization matrix (the per-coefficient
+// libjxl 0.13.0 default DCT8 dequantization matrix (the per-coefficient
 // reconstruction step, before the global distance scale), extracted from
 // jxl::DequantMatrices::Matrix(DCT, c) via the validation oracle. Indexed
 // [channel][k] in libjxl raster order k = horizontal_freq*8 + vertical_freq,

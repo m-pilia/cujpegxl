@@ -116,9 +116,9 @@ http_archive(
         "printf '\\nexports_files(glob([\"*.cc\", \"*.h\"]), visibility = [\"//visibility:public\"])\\n' >> tools/BUILD",
         "printf 'package(default_visibility = [\"//visibility:public\"])\\n' > BUILD.bazel",
     ],
-    sha256 = "ab38928f7f6248e2a98cc184956021acb927b16a0dee71b4d260dc040a4320ea",
-    strip_prefix = "libjxl-0.11.2",
-    urls = ["https://github.com/libjxl/libjxl/archive/refs/tags/v0.11.2.tar.gz"],
+    sha256 = "24d18c9af2d1f5a17730b3f8d3f70a5c16e5ac303f5d9d5fe9dc00cf7ca82af2",
+    strip_prefix = "libjxl-0.13.0",
+    urls = ["https://github.com/libjxl/libjxl/archive/refs/tags/v0.13.0.tar.gz"],
 )
 
 http_archive(

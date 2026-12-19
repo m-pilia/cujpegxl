@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Butteraugli follows libjxl 0.11.2's lib/jxl/butteraugli/butteraugli.cc,
+// Butteraugli follows libjxl 0.13.0's lib/jxl/butteraugli/butteraugli.cc,
 // convolve_separable5.cc and convolve_slow.cc operation by operation, in the
 // same types, for ButteraugliComparator::Make and Diffmap with hf_asymmetry
 // and xmul 1. The target is built without floating-point contraction. libjxl,

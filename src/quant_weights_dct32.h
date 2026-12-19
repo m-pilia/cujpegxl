@@ -6,7 +6,7 @@
 
 namespace cujpegxl {
 
-// libjxl 0.11.2 default DCT32 dequantization matrix (the per-coefficient
+// libjxl 0.13.0 default DCT32 dequantization matrix (the per-coefficient
 // reconstruction step, before the global distance scale), extracted from
 // jxl::DequantMatrices::Matrix(DCT32X32, c) via the validation oracle. Indexed
 // [channel][k] in libjxl transposed-raster order k = horizontal_freq*32 +

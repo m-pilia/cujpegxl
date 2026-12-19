@@ -172,7 +172,10 @@ int run_dcfromllf(std::size_t block_dim, const char* in_path, const char* out_pa
 
     const std::size_t side{block_dim / 8};
     std::vector<float> dc(side * side, 0.0f);
-    jxl::DCFromLowestFrequencies(square_strategy(block_dim), coeffs.data(), dc.data(), side);
+    // libjxl requires a 64-byte-aligned scratch buffer of 4 * kMaxBlocks^2 floats.
+    alignas(64) float scratch[4 * 32 * 32];
+    jxl::DCFromLowestFrequencies(square_strategy(block_dim), coeffs.data(), dc.data(), side,
+                                 scratch);
     return write_planar(out_path, dc) ? 0 : 1;
 }
 

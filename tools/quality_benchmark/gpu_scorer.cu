@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
-// SSIMULACRA2 follows libjxl 0.11.2's tools/ssimulacra2.cc, gauss_blur.cc and
+// SSIMULACRA2 follows libjxl 0.13.0's tools/ssimulacra2.cc, gauss_blur.cc and
 // enc_xyb.cc operation by operation, in the same types. The target is built
 // without floating-point contraction, and fmaf stands exactly where libjxl's
 // Highway code, dispatched to AVX2, uses MulAdd, NegMulAdd or NegMulSub.
