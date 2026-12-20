@@ -40,10 +40,12 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -66,9 +68,10 @@ constexpr const char* USAGE =
     "Usage:\n"
     "  encode_bench --codec=<cujpegxl|nvjpeg> --dims=WxH [options] <file1.nv12> [...]\n"
     "\n"
-    "Input files are raw NV12 (BT.709 full range, 4:2:0) byte streams of size\n"
-    "W*H*3/2. The encoder reads them as device-resident inputs: H2D upload is\n"
-    "performed once at startup and excluded from the timed window.\n"
+    "Input files are raw NV12 (4:2:0) frames of W*H luma bytes and\n"
+    "ceil(H/2) rows of ceil(W/2) chroma pairs. The encoder reads them as\n"
+    "device-resident inputs: H2D upload is performed once at startup and\n"
+    "excluded from the timed window.\n"
     "\n"
     "Options:\n"
     "  --codec=<cujpegxl|nvjpeg>   Encoder to benchmark (required).\n"
@@ -77,6 +80,10 @@ constexpr const char* USAGE =
     "  --warmup=N                  Untimed warmup encode iterations (default 1).\n"
     "  --distance=F                cujpegxl Butteraugli distance (default 1.0).\n"
     "  --pipeline-depth=N          cujpegxl frames in flight (default 4).\n"
+    "  --matrix=<bt709|bt601>      cujpegxl Y'CbCr matrix (default bt709).\n"
+    "  --range=<full|limited>      cujpegxl sample range (default full).\n"
+    "  --siting=<center|left>      cujpegxl horizontal chroma siting (default\n"
+    "                              center).\n"
     "  --quality=N                 nvJPEG quality 1..100 (default 90).\n"
     "  --device=N                  CUDA device ordinal (default 0).\n"
     "  --dataset=NAME              Dataset name recorded in the run document.\n"
@@ -96,6 +103,9 @@ struct Args {
     int warmup{1};
     double distance{1.0};
     std::size_t pipeline_depth{4};
+    cujpegxl::YcbcrMatrix matrix{cujpegxl::YcbcrMatrix::BT709};
+    cujpegxl::YcbcrRange range{cujpegxl::YcbcrRange::FULL};
+    cujpegxl::ChromaSiting siting{cujpegxl::ChromaSiting::CENTER};
     int quality{90};
     int device{0};
     bool profile{false};
@@ -153,6 +163,18 @@ std::string take_value(int argc, char** argv, int& i, const std::string& arg) {
     die("missing value for " + arg);
 }
 
+template <typename Enum>
+Enum take_choice(int argc, char** argv, int& i, const std::string& arg,
+                 std::initializer_list<std::pair<std::string_view, Enum>> choices) {
+    const std::string value{take_value(argc, argv, i, arg)};
+    for (const auto& [name, choice] : choices) {
+        if (value == name) {
+            return choice;
+        }
+    }
+    die("invalid value for " + arg.substr(0, arg.find('=')) + ": " + value);
+}
+
 Args parse_args(int argc, char** argv) {
     Args a;
     for (int i{1}; i < argc; ++i) {
@@ -203,6 +225,19 @@ Args parse_args(int argc, char** argv) {
                 die("--pipeline-depth requires a positive integer");
             }
             a.pipeline_depth = static_cast<std::size_t>(v);
+        } else if (starts_with(arg, "--matrix")) {
+            a.matrix = take_choice<cujpegxl::YcbcrMatrix>(
+                argc, argv, i, arg,
+                {{"bt709", cujpegxl::YcbcrMatrix::BT709}, {"bt601", cujpegxl::YcbcrMatrix::BT601}});
+        } else if (starts_with(arg, "--range")) {
+            a.range = take_choice<cujpegxl::YcbcrRange>(
+                argc, argv, i, arg,
+                {{"full", cujpegxl::YcbcrRange::FULL}, {"limited", cujpegxl::YcbcrRange::LIMITED}});
+        } else if (starts_with(arg, "--siting")) {
+            a.siting =
+                take_choice<cujpegxl::ChromaSiting>(argc, argv, i, arg,
+                                                    {{"center", cujpegxl::ChromaSiting::CENTER},
+                                                     {"left", cujpegxl::ChromaSiting::LEFT}});
         } else if (starts_with(arg, "--quality")) {
             long v{0};
             if (!parse_long(take_value(argc, argv, i, arg).c_str(), &v)) {
@@ -238,7 +273,7 @@ struct BenchImage {
 };
 
 BenchImage load_nv12(const std::string& path, std::uint32_t width, std::uint32_t height) {
-    const std::size_t expected{static_cast<std::size_t>(width) * height * 3 / 2};
+    const std::size_t expected{cujpegxl::tools::DevicePlanarYuv::nv12_bytes(width, height)};
     BenchImage img{};
     img.host.resize(expected);
     std::ifstream f{path, std::ios::binary};
@@ -254,7 +289,7 @@ BenchImage load_nv12(const std::string& path, std::uint32_t width, std::uint32_t
 
 void upload_nv12(BenchImage& img, std::uint32_t width, std::uint32_t height) {
     const std::size_t luma_bytes{static_cast<std::size_t>(width) * height};
-    const std::size_t chroma_bytes{static_cast<std::size_t>(width) * (height / 2)};
+    const std::size_t chroma_bytes{img.host.size() - luma_bytes};
     check_cuda(cudaMalloc(&img.d_luma, luma_bytes), "cudaMalloc luma");
     check_cuda(cudaMalloc(&img.d_chroma, chroma_bytes), "cudaMalloc chroma");
     check_cuda(cudaMemcpy(img.d_luma, img.host.data(), luma_bytes, cudaMemcpyHostToDevice),
@@ -315,9 +350,6 @@ int run(int argc, char** argv) {
     }
     if (args.files.empty()) {
         die("at least one NV12 input file is required");
-    }
-    if (args.width % 2 != 0 || args.height % 2 != 0) {
-        die("dims must be even (NV12 4:2:0 constraint)");
     }
     if (args.iterations < 1) {
         die("--iterations must be >= 1");
@@ -422,11 +454,16 @@ int run(int argc, char** argv) {
             const BenchImage& img{images[f % images.size()]};
             submitted[f] = std::chrono::steady_clock::now();
             ranges[f % depth] = nvtxRangeStartA("cujpegxl_encode");
-            const cujpegxl::InputImage image{.format = cujpegxl::InputFormat::NV12,
-                                             .width = args.width,
-                                             .height = args.height,
-                                             .planes = {img.d_luma, img.d_chroma},
-                                             .pitches = {args.width, args.width}};
+            const cujpegxl::InputImage image{
+                .format = cujpegxl::InputFormat::NV12,
+                .width = args.width,
+                .height = args.height,
+                .planes = {img.d_luma, img.d_chroma},
+                .pitches = {args.width,
+                            cujpegxl::row_bytes(cujpegxl::CHROMA_420_PLANE, args.width)},
+                .matrix = args.matrix,
+                .range = args.range,
+                .siting = args.siting};
             if (!encoder.submit(image, nullptr, nullptr, static_cast<float>(args.distance),
                                 outputs[f % depth].data(), outputs[f % depth].size())) {
                 die("cujpegxl submit failed");

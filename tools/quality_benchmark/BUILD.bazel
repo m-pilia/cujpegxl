@@ -138,6 +138,7 @@ py_library(
         ":pynvjpeg",
         "//python:cujpegxl",
         "//tools/corpus:corpus_prep_lib",
+        "//tools/corpus:dataset_input_lib",
         "//tools/corpus:jxl_dir_lib",
         "//tools/metadata:run_document",
         requirement("numpy"),

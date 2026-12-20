@@ -3,9 +3,10 @@
 
 """Flat directory of externally encoded cujpegxl .jxl files.
 
-Each file is named `<frame>_<rung>_d=<distance>.jxl`, with the frame's source
-PNG stem, the corpus rung name and the distance as Python float repr (`1.0`,
-`0.5`, `2.5`). Files outside the requested matrix are ignored.
+Each file is named `<image>_<resolution>_d=<distance>.jxl`, with the image's
+stem (a PNG's, or `<sequence stem>_f<frame index>`), its resolution (a corpus
+rung name or `native`) and the distance as Python float repr (`1.0`, `0.5`,
+`2.5`). Files outside the requested matrix are ignored.
 """
 
 from __future__ import annotations
@@ -13,12 +14,12 @@ from __future__ import annotations
 import pathlib
 from typing import Iterable
 
-# (frame stem, rung name, distance)
+# (image stem, resolution, distance)
 JxlKey = tuple[str, str, float]
 
 
-def jxl_name(frame: str, rung: str, distance: float) -> str:
-    return f"{frame}_{rung}_d={float(distance)!r}.jxl"
+def jxl_name(image: str, resolution: str, distance: float) -> str:
+    return f"{image}_{resolution}_d={float(distance)!r}.jxl"
 
 
 def jxl_paths(jxl_dir: pathlib.Path, keys: Iterable[JxlKey]) -> dict[JxlKey, pathlib.Path]:

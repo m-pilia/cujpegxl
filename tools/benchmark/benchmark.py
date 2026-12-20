@@ -1,15 +1,18 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Benchmark encode time on the 4K data corpus.
+"""Benchmark encode time on a set of images.
 
-The cujpegxl and nvJPEG paths use the NV12 corpus and exclude input upload from
-their timed window. Libjxl and gjxl receive RGB reconstructed from those same
-NV12 frames. Gjxl uses its public C API, so its timed call includes input
-conversion, upload, encoding, and output publication.
+The images are PNGs (4K masters downscaled to a --rung, or at their own size)
+or frames of raw I420 sequences, converted to NV12 frames. The cujpegxl and
+nvJPEG paths use the NV12 frames and exclude input upload from their timed
+window. Libjxl and gjxl receive RGB reconstructed from those same NV12 frames.
+Gjxl uses its public C API, so its timed call includes input conversion,
+upload, encoding, and output publication.
 
-The run document (tools/metadata/run_metadata.h) holds the benchmark binary's
-rows, and its metadata the binary's own as a child.
+The benchmark binary runs once per frame size. The run document
+(tools/metadata/run_metadata.h) holds the rows of all its runs, and its
+metadata theirs as children.
 
 Profiling for cujpegxl is exposed via --profile: it forwards to encode_bench's
 --profile flag (single iteration, NVTX ranges, capture commands) so a
@@ -32,9 +35,10 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 
 import corpus_prep as cp
+import dataset_input
 import run_document
 
 
@@ -95,61 +99,80 @@ def resolve_encode_bench(codec: str = "cujpegxl") -> pathlib.Path:
     )
 
 
-def generate_corpus(frames: list[pathlib.Path], rung: cp.Rung,
-                    out_dir: pathlib.Path) -> list[pathlib.Path]:
+@dataclass(frozen=True)
+class FrameGroup:
+    """Files of frames of one size and colour description."""
+
+    width: int
+    height: int
+    colour: cp.Colour
+    files: list[pathlib.Path]
+
+
+def generate_corpus(sources: list[cp.Source], out_dir: pathlib.Path) -> list[FrameGroup]:
+    """Write the NV12 frames of `sources`, grouped by size and colour in their order."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    return [cp.write_rung_nv12(source, cp.load_rgb(source), rung, out_dir)[0]
-            for source in frames]
+    groups: dict[tuple[int, int, cp.Colour], list[pathlib.Path]] = {}
+    for source in sources:
+        frame = source.load()
+        path = out_dir / f"{source.stem}_{source.resolution}.nv12"
+        path.write_bytes(frame.data)
+        groups.setdefault((frame.width, frame.height, frame.colour), []).append(path)
+    return [FrameGroup(*key, files) for key, files in groups.items()]
 
 
-def generate_rgb_corpus(nv12_files: list[pathlib.Path], rung: cp.Rung) -> list[pathlib.Path]:
+def generate_rgb_corpus(group: FrameGroup) -> FrameGroup:
     rgb_files = []
-    for nv12_file in nv12_files:
+    for nv12_file in group.files:
         rgb_file = nv12_file.with_suffix(".rgb")
-        rgb_file.write_bytes(cp.nv12_to_rgb(nv12_file.read_bytes(), rung.width, rung.height).tobytes())
+        frame = cp.Nv12Frame(nv12_file.read_bytes(), group.width, group.height, group.colour)
+        rgb_file.write_bytes(frame.rgb().tobytes())
         rgb_files.append(rgb_file)
-    return rgb_files
+    return replace(group, files=rgb_files)
 
 
-def build_command(bench: pathlib.Path, nv12_files: list[pathlib.Path], rung: cp.Rung, *,
-                  codec: str, iterations: int, warmup: int, device: int, dataset: str,
-                  output: pathlib.Path, distance: float = 1.0, quality: int = 90, effort: int = 7,
+def build_command(bench: pathlib.Path, group: FrameGroup, *, codec: str, iterations: int,
+                  warmup: int, device: int, dataset: str, output: pathlib.Path,
+                  distance: float = 1.0, quality: int = 90, effort: int = 7,
                   pipeline_depth: int | None = None, profile: bool = False) -> list[str]:
     if codec in ("libjxl", "gjxl"):
-        cmd = [str(bench), f"--dataset={dataset}", f"--output={output}", codec, str(rung.width),
-               str(rung.height), str(iterations), str(warmup), str(distance), str(effort)]
+        cmd = [str(bench), f"--dataset={dataset}", f"--output={output}", codec, str(group.width),
+               str(group.height), str(iterations), str(warmup), str(distance), str(effort)]
         if codec == "gjxl":
             cmd.append(str(device))
-        return [*cmd, *map(str, nv12_files)]
+        return [*cmd, *map(str, group.files)]
     cmd = [
         str(bench),
         "--codec", codec,
-        "--dims", f"{rung.width}x{rung.height}",
+        "--dims", f"{group.width}x{group.height}",
         "--iterations", str(iterations),
         "--warmup", str(warmup),
         "--device", str(device),
         "--dataset", dataset,
         "--output", str(output),
     ]
-    cmd += ["--distance", str(distance)] if codec == "cujpegxl" else ["--quality", str(quality)]
+    if codec == "cujpegxl":
+        cmd += ["--distance", str(distance), "--matrix", group.colour.matrix,
+                "--range", group.colour.range, "--siting", group.colour.siting]
+    else:
+        cmd += ["--quality", str(quality)]
     if pipeline_depth is not None:
         cmd += ["--pipeline-depth", str(pipeline_depth)]
     if profile:
         cmd.append("--profile")
-    cmd += [str(p) for p in nv12_files]
+    cmd += [str(p) for p in group.files]
     return cmd
 
 
-def benchmark_codec(bench: pathlib.Path, nv12_files: list[pathlib.Path], rung: cp.Rung, *,
-                    codec: str, iterations: int, warmup: int, device: int, dataset: str,
-                    output: pathlib.Path, distance: float = 1.0, quality: int = 90,
-                    effort: int = 7) -> dict:
+def benchmark_codec(bench: pathlib.Path, group: FrameGroup, *, codec: str, iterations: int,
+                    warmup: int, device: int, dataset: str, output: pathlib.Path,
+                    distance: float = 1.0, quality: int = 90, effort: int = 7) -> dict:
     """Run one encode_bench invocation and return its run document, written to `output`.
 
     Each call includes its own warmup iterations (excluded from the timed window
     by encode_bench), so a codec is never measured cold.
     """
-    cmd = build_command(bench, nv12_files, rung, codec=codec, iterations=iterations, warmup=warmup,
+    cmd = build_command(bench, group, codec=codec, iterations=iterations, warmup=warmup,
                         device=device, dataset=dataset, output=output, distance=distance,
                         quality=quality, effort=effort)
     print(f"running: {' '.join(cmd)}", file=sys.stderr)
@@ -165,12 +188,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codec", required=True,
                         choices=["cujpegxl", "nvjpeg", "libjxl", "gjxl"])
-    parser.add_argument(
-        "--rung",
-        default="2160p",
-        choices=[r.name for r in cp.LADDER],
-        help="Ladder rung to benchmark (2160p = 3840x2160). Default: 2160p.",
-    )
+    dataset_input.add_arguments(parser, "--rung")
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--distance", type=float, default=1.0, help="cujpegxl only.")
@@ -187,16 +205,10 @@ def main(argv: list[str] | None = None) -> int:
         "the nsys/ncu capture commands.",
     )
     parser.add_argument(
-        "--data-dir",
-        type=pathlib.Path,
-        default=pathlib.Path("data"),
-        help="Directory with source PNG frames (default: data).",
-    )
-    parser.add_argument(
         "--nv12-dir",
         type=pathlib.Path,
         default=None,
-        help="Persist the generated NV12 corpus here instead of a temp dir.",
+        help="Persist the generated NV12 frames here instead of a temp dir.",
     )
     parser.add_argument(
         "--encode-bench",
@@ -225,36 +237,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.codec == "gjxl" and args.device != 0:
         parser.error("gjxl uses CUDA device 0; set CUDA_VISIBLE_DEVICES to select another GPU")
 
-    rung = cp.rung_by_name(args.rung)
     bench = args.encode_bench if args.encode_bench is not None else resolve_encode_bench(args.codec)
     if not bench.exists():
         parser.error(f"encode_bench binary not found at {bench}")
 
-    frames = cp.data_frames(args.data_dir)
+    dataset = dataset_input.from_args(parser, args)
     metadata = run_document.run_metadata("benchmark")
-    metadata["dataset"] = run_document.dataset_metadata(args.data_dir, frames)
+    metadata["dataset"] = dataset.metadata
 
     with tempfile.TemporaryDirectory() as tmp:
-        nv12_files = generate_corpus(
-            frames, rung, args.nv12_dir if args.nv12_dir is not None else pathlib.Path(tmp))
-        files = generate_rgb_corpus(nv12_files, rung) if args.codec in ("libjxl", "gjxl") else nv12_files
-        return _invoke_bench(bench, files, args, rung, metadata, pathlib.Path(tmp) / "bench.json")
-
-
-def _invoke_bench(bench: pathlib.Path, nv12_files: list[pathlib.Path], args: argparse.Namespace,
-                  rung: cp.Rung, metadata: dict, bench_output: pathlib.Path) -> int:
-    cmd = build_command(bench, nv12_files, rung, codec=args.codec, iterations=args.iterations,
-                        warmup=args.warmup, device=args.device,
-                        dataset=metadata["dataset"]["name"], output=bench_output,
-                        distance=args.distance, quality=args.quality, effort=args.effort or 7,
-                        pipeline_depth=args.pipeline_depth, profile=args.profile)
-    print(f"running: {' '.join(cmd)}", file=sys.stderr)
-    completed = subprocess.run(cmd, check=False)
-    if completed.returncode != 0:
-        return completed.returncode
-    bench_document = json.loads(bench_output.read_text())
-    metadata["children"] = [bench_document["metadata"]]
-    run_document.write({"metadata": metadata, "rows": bench_document["rows"]}, args.output)
+        groups = generate_corpus(
+            dataset.sources, args.nv12_dir if args.nv12_dir is not None else pathlib.Path(tmp))
+        if args.codec in ("libjxl", "gjxl"):
+            groups = [generate_rgb_corpus(group) for group in groups]
+        documents = []
+        for index, group in enumerate(groups):
+            bench_output = pathlib.Path(tmp) / f"bench_{index}.json"
+            cmd = build_command(bench, group, codec=args.codec, iterations=args.iterations,
+                                warmup=args.warmup, device=args.device,
+                                dataset=metadata["dataset"]["name"], output=bench_output,
+                                distance=args.distance, quality=args.quality,
+                                effort=args.effort or 7, pipeline_depth=args.pipeline_depth,
+                                profile=args.profile)
+            print(f"running: {' '.join(cmd)}", file=sys.stderr)
+            completed = subprocess.run(cmd, check=False)
+            if completed.returncode != 0:
+                return completed.returncode
+            documents.append(json.loads(bench_output.read_text()))
+    metadata["children"] = [document["metadata"] for document in documents]
+    run_document.write({"metadata": metadata,
+                        "rows": [row for document in documents for row in document["rows"]]},
+                       args.output)
     return 0
 
 

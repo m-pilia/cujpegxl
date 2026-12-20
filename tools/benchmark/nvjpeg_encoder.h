@@ -17,6 +17,9 @@ namespace cujpegxl::tools {
 // takes. Errors throw std::runtime_error.
 class DevicePlanarYuv {
 public:
+    // The bytes of a tightly packed NV12 frame of any size.
+    static std::size_t nv12_bytes(std::uint32_t width, std::uint32_t height);
+
     DevicePlanarYuv(const std::uint8_t* nv12, std::uint32_t width, std::uint32_t height);
     ~DevicePlanarYuv();
     DevicePlanarYuv(const DevicePlanarYuv&) = delete;

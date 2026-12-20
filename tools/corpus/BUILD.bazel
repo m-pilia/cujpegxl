@@ -26,6 +26,17 @@ py_binary(
 )
 
 py_library(
+    name = "dataset_input_lib",
+    srcs = ["dataset_input.py"],
+    imports = ["."],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":corpus_prep_lib",
+        "//tools/metadata:run_document",
+    ],
+)
+
+py_library(
     name = "jxl_dir_lib",
     srcs = ["jxl_dir.py"],
     imports = ["."],
@@ -44,5 +55,20 @@ py_test(
     deps = [
         ":corpus_prep_lib",
         requirement("numpy"),
+        requirement("pillow"),
+    ],
+)
+
+py_test(
+    name = "dataset_input_test",
+    srcs = ["dataset_input_test.py"],
+    tags = [
+        # The instrumented extension cannot be dlopen'd by an uninstrumented CPython
+        "no-sanitizers",
+    ],
+    deps = [
+        ":corpus_prep_lib",
+        ":dataset_input_lib",
+        requirement("pillow"),
     ],
 )

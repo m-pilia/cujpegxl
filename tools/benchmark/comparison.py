@@ -23,21 +23,22 @@ import run_document
 DEFAULT_PAIRS: tuple[tuple[int, float], ...] = ((90, 1.0), (80, 1.5))
 
 
-def run_comparison(pairs: tuple[tuple[int, float], ...], *, frames: list[pathlib.Path],
-                   dataset: str, rung: cp.Rung, iterations: int, warmup: int,
+def run_comparison(pairs: tuple[tuple[int, float], ...], *, sources: list[cp.PngSource],
+                   dataset: str, iterations: int, warmup: int,
                    device: int) -> list[tuple[dict, dict]]:
     """Return the nvJPEG and cujpegxl run documents of each pair."""
     bench = bm.resolve_encode_bench()
 
     results: list[tuple[dict, dict]] = []
     with tempfile.TemporaryDirectory() as tmp:
-        nv12_files = bm.generate_corpus(frames, rung, pathlib.Path(tmp))
+        # The rung masters are all downscaled to one size.
+        [group] = bm.generate_corpus(sources, pathlib.Path(tmp))
         for quality, distance in pairs:
-            nvjpeg = bm.benchmark_codec(bench, nv12_files, rung, codec="nvjpeg",
+            nvjpeg = bm.benchmark_codec(bench, group, codec="nvjpeg",
                                         iterations=iterations, warmup=warmup, device=device,
                                         dataset=dataset, output=pathlib.Path(tmp) / "nvjpeg.json",
                                         quality=quality)
-            cujpegxl = bm.benchmark_codec(bench, nv12_files, rung, codec="cujpegxl",
+            cujpegxl = bm.benchmark_codec(bench, group, codec="cujpegxl",
                                           iterations=iterations, warmup=warmup, device=device,
                                           dataset=dataset,
                                           output=pathlib.Path(tmp) / "cujpegxl.json",
@@ -95,13 +96,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    rung = cp.rung_by_name(args.rung)
-    frames = cp.data_frames(args.data_dir)
+    sources = cp.png_sources(args.data_dir, args.rung)
     metadata = run_document.run_metadata("comparison")
-    metadata["dataset"] = run_document.dataset_metadata(args.data_dir, frames)
-    documents = run_comparison(DEFAULT_PAIRS, frames=frames, dataset=metadata["dataset"]["name"],
-                               rung=rung, iterations=args.iterations, warmup=args.warmup,
-                               device=args.device)
+    metadata["dataset"] = run_document.dataset_metadata(
+        args.data_dir, [source.path for source in sources])
+    documents = run_comparison(DEFAULT_PAIRS, sources=sources,
+                               dataset=metadata["dataset"]["name"], iterations=args.iterations,
+                               warmup=args.warmup, device=args.device)
     results = [(bm.BenchStats.from_row(nvjpeg["rows"][0]),
                 bm.BenchStats.from_row(cujpegxl["rows"][0])) for nvjpeg, cujpegxl in documents]
 

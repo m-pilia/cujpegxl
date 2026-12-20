@@ -31,6 +31,7 @@ cc_library(
     srcs = ["nvjpeg_encoder.cc"],
     hdrs = ["nvjpeg_encoder.h"],
     deps = [
+        "//src:input_format",
         "@cuda//:cuda_runtime_static",
     ] + select({
         "//platforms:is_jetson_jp62": ["@cuda//:nvjpeg_static"],
@@ -114,6 +115,7 @@ py_library(
     ],
     deps = [
         "//tools/corpus:corpus_prep_lib",
+        "//tools/corpus:dataset_input_lib",
         "//tools/metadata:run_document",
         requirement("numpy"),
         requirement("pillow"),

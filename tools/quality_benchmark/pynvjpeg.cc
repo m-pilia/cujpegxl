@@ -21,9 +21,8 @@ namespace {
 
 nb::bytes encode_jpeg(const nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>& nv12,
                       std::uint32_t width, std::uint32_t height, int quality, int device) {
-    const std::size_t expected{static_cast<std::size_t>(width) * height * 3 / 2};
-    if (nv12.size() != expected) {
-        throw std::invalid_argument("nv12 array must hold width*height*3/2 bytes");
+    if (nv12.size() != cujpegxl::tools::DevicePlanarYuv::nv12_bytes(width, height)) {
+        throw std::invalid_argument("nv12 array must hold one tightly packed NV12 frame");
     }
     if (cudaSetDevice(device) != cudaSuccess) {
         throw std::runtime_error("cudaSetDevice failed");

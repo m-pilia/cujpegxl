@@ -77,7 +77,7 @@ class DecodeJpegTest(unittest.TestCase):
         rgb = _gradient(64, 64)
         jpeg = _jpeg_from_bt709_ycbcr(rgb)
 
-        recovered = qb.decode_jpeg(jpeg)
+        recovered = qb.decode_jpeg(jpeg, cp.Colour())
         self.assertEqual(recovered.shape, rgb.shape)
         self.assertEqual(recovered.dtype, np.uint8)
 
@@ -125,16 +125,6 @@ class MetricContractTest(unittest.TestCase):
         self.assertGreater(pygpumetrics.Scorer(img).score(decoded).psnr, 30.0)
 
 
-class EnsureShapeTest(unittest.TestCase):
-    def test_rejects_wrong_geometry(self) -> None:
-        rgb = np.zeros((54, 96, 3), dtype=np.uint8)
-        with self.assertRaises(ValueError) as ctx:
-            qb.ensure_shape(rgb, cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT, "img.png")
-        self.assertIn("expected 3840x2160", str(ctx.exception))
-        self.assertIn("96x54", str(ctx.exception))
-        qb.ensure_shape(rgb, 96, 54, "img.png")
-
-
 def _row_dict(
     image: str, codec: str, param: str, resolution: str | None = "2160p"
 ) -> dict:
@@ -159,7 +149,7 @@ class LoadCachedRowsTest(unittest.TestCase):
 
     def setUp(self):
         self.cfg = qb.BenchConfig(distances=(0.5,), qualities=(70,))
-        self.frames = [pathlib.Path("a.png")]
+        self.sources = [cp.PngSource(pathlib.Path("a.png"), "2160p")]
 
     def test_skips_cujpegxl_and_round_trips_fields(self):
         rows = [
@@ -167,7 +157,7 @@ class LoadCachedRowsTest(unittest.TestCase):
             _row_dict("a.png", "libjxl", "d=0.5"),
             _row_dict("a.png", "nvjpeg", "q=70"),
         ]
-        cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "2160p")
+        cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, self.cfg)
         self.assertEqual(
             set(cache),
             {("2160p", "a.png", "libjxl", "d=0.5"), ("2160p", "a.png", "nvjpeg", "q=70")},
@@ -194,7 +184,8 @@ class LoadCachedRowsTest(unittest.TestCase):
             _row_dict("a.png", "libjxl", "d=0.5", resolution="1080p"),
             _row_dict("a.png", "nvjpeg", "q=70", resolution="1080p"),
         ]
-        cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "1080p")
+        cache = qb.load_cached_rows(self.CACHE_PATH, rows,
+                                     [cp.PngSource(pathlib.Path("a.png"), "1080p")], self.cfg)
         self.assertEqual(
             set(cache),
             {
@@ -210,7 +201,7 @@ class LoadCachedRowsTest(unittest.TestCase):
             _row_dict("a.png", "nvjpeg", "q=70"),
         ]
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, self.cfg)
         self.assertIn("no resolution field", str(ctx.exception))
         self.assertIn("a.png libjxl d=0.5", str(ctx.exception))
 
@@ -221,10 +212,11 @@ class LoadCachedRowsTest(unittest.TestCase):
         ]
         cfg = qb.BenchConfig(distances=(0.5, 1.0), qualities=(70,))
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, cfg)
         self.assertIn("d=1.0", str(ctx.exception))
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(self.CACHE_PATH, rows, [pathlib.Path("b.png")], cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows,
+                                 [cp.PngSource(pathlib.Path("b.png"), "2160p")], cfg)
         self.assertIn("b.png", str(ctx.exception))
 
     def test_rejects_cache_lacking_requested_resolution(self):
@@ -233,7 +225,7 @@ class LoadCachedRowsTest(unittest.TestCase):
             _row_dict("a.png", "nvjpeg", "q=70", resolution="1080p"),
         ]
         with self.assertRaises(ValueError) as ctx:
-            qb.load_cached_rows(self.CACHE_PATH, rows, self.frames, self.cfg, "2160p")
+            qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, self.cfg)
         self.assertIn("2160p a.png nvjpeg q=70", str(ctx.exception))
 
 
@@ -242,21 +234,26 @@ class FileCujpegxlTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = pathlib.Path(self._tmp.name)
-        self.rung = cp.rung_by_name("2160p")
-        self.frames = [self.tmp / "a.png"]
+        self.source = cp.PngSource(self.tmp / "a.png", "2160p")
+        self.frame = cp.Nv12Frame(b"", 0, 0, cp.Colour())
 
-    def test_reads_the_file_named_by_frame_rung_and_distance(self):
+    def test_reads_the_file_named_by_image_resolution_and_distance(self):
         (self.tmp / "a_2160p_d=0.5.jxl").write_bytes(b"half")
         (self.tmp / "a_2160p_d=1.0.jxl").write_bytes(b"one")
-        read = qb.file_cujpegxl(self.tmp, self.frames, self.rung, (0.5, 1.0))
-        nv12 = np.zeros(0, dtype=np.uint8)
-        self.assertEqual(read("a", self.rung, nv12, 0.5), b"half")
-        self.assertEqual(read("a", self.rung, nv12, 1.0), b"one")
+        read = qb.file_cujpegxl(self.tmp, [self.source], (0.5, 1.0))
+        self.assertEqual(read(self.source, self.frame, 0.5), b"half")
+        self.assertEqual(read(self.source, self.frame, 1.0), b"one")
+
+    def test_names_sequence_frames_by_index(self):
+        source = cp.YuvSource(self.tmp / "seq.yuv", 7, 2, 2, cp.Colour())
+        (self.tmp / "seq_f7_native_d=1.0.jxl").write_bytes(b"seven")
+        read = qb.file_cujpegxl(self.tmp, [source], (1.0,))
+        self.assertEqual(read(source, self.frame, 1.0), b"seven")
 
     def test_rejects_directory_missing_requested_files(self):
         (self.tmp / "a_2160p_d=0.5.jxl").write_bytes(b"half")
         with self.assertRaises(FileNotFoundError) as ctx:
-            qb.file_cujpegxl(self.tmp, self.frames, self.rung, (0.5, 1.0))
+            qb.file_cujpegxl(self.tmp, [self.source], (0.5, 1.0))
         self.assertIn("a_2160p_d=1.0.jxl", str(ctx.exception))
 
 
@@ -284,19 +281,74 @@ class BenchImagesTest(unittest.TestCase):
                 jxl = pylibjxl.encode(reference, distance)
                 (tmp / f"{frame.stem}_{rung.name}_d={distance}.jxl").write_bytes(jxl)
                 encoded.append(qb.Encoded("cujpegxl", f"d={distance}", jxl))
-            job = qb.ImageJob(frame.name, rung.name, rung.width, rung.height, reference, encoded)
+            job = qb.ImageJob(frame.name, rung.name, rung.width, rung.height, cp.Colour(),
+                              reference, encoded)
             expected.extend(qb.score_image(job, qb.decode_image(job), cfg.device))
             for codec, param in [("libjxl", "d=1.0"), ("libjxl", "d=4.0"), ("nvjpeg", "q=80")]:
                 row = qb.Row(**_row_dict(frame.name, codec, param, rung.name))
                 cached[(rung.name, frame.name, codec, param)] = row
                 expected.append(row)
 
-        cujpegxl = qb.file_cujpegxl(tmp, frames, rung, cfg.distances)
+        sources = [cp.PngSource(frame, rung.name) for frame in frames]
+        cujpegxl = qb.file_cujpegxl(tmp, sources, cfg.distances)
         for jobs in (1, 2):
             with self.subTest(jobs=jobs):
                 self.assertEqual(
-                    qb.bench_images(frames, rung, cfg, cujpegxl, cached, jobs), expected)
+                    qb.bench_images(sources, cfg, cujpegxl, cached, jobs), expected)
 
+
+def _psnr(a: np.ndarray, b: np.ndarray) -> float:
+    return float(10 * np.log10(255.0**2 / np.mean((a.astype(np.float64) - b) ** 2)))
+
+
+class ColourTest(unittest.TestCase):
+    def test_reference_follows_the_encoders_reading_of_the_colour(self):
+        # Odd dimensions; random chroma makes every colour description read
+        # the samples differently.
+        width, height = 259, 45
+        y, x = np.mgrid[0:height, 0:width]
+        luma = (60 + x // 2 + y).astype(np.uint8)
+        chroma = np.random.default_rng(0).integers(
+            40, 216, ((height + 1) // 2, 2 * ((width + 1) // 2)), dtype=np.uint8)
+        data = luma.tobytes() + chroma.tobytes()
+        colours = [cp.Colour(), cp.Colour(siting="left"), cp.Colour("bt601", "limited")]
+        references = {c: cp.Nv12Frame(data, width, height, c).rgb() for c in colours}
+        encode = qb.device_cujpegxl(device=0)
+        for colour in colours:
+            with self.subTest(colour=colour):
+                frame = cp.Nv12Frame(data, width, height, colour)
+                decoded = pylibjxl.decode(encode(None, frame, 0.5))
+                matching = _psnr(decoded, references[colour])
+                for other in colours:
+                    if other != colour:
+                        self.assertGreater(matching, _psnr(decoded, references[other]) + 1.0)
+
+
+class SequenceTest(unittest.TestCase):
+    def test_scores_odd_sized_sequence_frames_with_every_codec(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        path = pathlib.Path(tmp_dir.name) / "seq.yuv"
+        width, height = 259, 45
+        y, x = np.mgrid[0:height, 0:width]
+        chroma_y, chroma_x = np.mgrid[0:(height + 1) // 2, 0:(width + 1) // 2]
+        path.write_bytes(b"".join(
+            plane.astype(np.uint8).tobytes()
+            for shift in (0, 40)
+            for plane in (40 + shift + x // 2 + y, 100 + chroma_x // 4, 150 - chroma_y)))
+        sources = cp.yuv_sources([path], width, height, 0, 2, cp.Colour(range="limited"))
+        cfg = qb.BenchConfig(distances=(1.0,), qualities=(90,))
+
+        rows = qb.bench_images(sources, cfg, qb.device_cujpegxl(cfg.device), None, jobs=1)
+
+        self.assertEqual(
+            [(r.image, r.resolution, r.codec, r.param) for r in rows],
+            [(image, "native", codec, param)
+             for image in ("seq_f0", "seq_f1")
+             for codec, param in (("cujpegxl", "d=1.0"), ("libjxl", "d=1.0"),
+                                  ("nvjpeg", "q=90"))])
+        for row in rows:
+            self.assertGreater(row.psnr, 35.0, row)
 
 if __name__ == "__main__":
     unittest.main()

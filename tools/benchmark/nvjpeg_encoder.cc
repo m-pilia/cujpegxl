@@ -9,6 +9,8 @@
 
 #include <cuda_runtime.h>
 
+#include "src/input_format.h"
+
 namespace cujpegxl::tools {
 namespace {
 
@@ -38,12 +40,17 @@ std::uint8_t* upload(const std::uint8_t* host, std::size_t bytes) {
 
 }  // namespace
 
+std::size_t DevicePlanarYuv::nv12_bytes(std::uint32_t width, std::uint32_t height) {
+    return static_cast<std::size_t>(width) * height +
+           row_bytes(CHROMA_420_PLANE, width) * plane_rows(CHROMA_420_PLANE, height);
+}
+
 DevicePlanarYuv::DevicePlanarYuv(const std::uint8_t* nv12, std::uint32_t width,
                                  std::uint32_t height)
     : width_{width}, height_{height} {
     const std::size_t luma_bytes{static_cast<std::size_t>(width) * height};
-    const std::size_t chroma_w{width / 2};
-    const std::size_t chroma_bytes{chroma_w * (height / 2)};
+    const std::size_t chroma_w{row_bytes(CHROMA_420_PLANE, width) / 2};
+    const std::size_t chroma_bytes{chroma_w * plane_rows(CHROMA_420_PLANE, height)};
     std::vector<std::uint8_t> cb(chroma_bytes);
     std::vector<std::uint8_t> cr(chroma_bytes);
     const std::uint8_t* uv{nv12 + luma_bytes};
