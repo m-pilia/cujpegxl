@@ -241,26 +241,31 @@ nlohmann::json dataset_metadata(const std::optional<std::string>& name,
     return {{"name", optional_json(name)}, {"files", file_manifest(paths)}};
 }
 
+std::string resolve_invocation_path(const std::string& path) {
+    if (std::filesystem::path{path}.is_absolute()) {
+        return path;
+    }
+    const char* invocation_directory{std::getenv("BUILD_WORKING_DIRECTORY")};
+    return ((invocation_directory != nullptr ? std::filesystem::path{invocation_directory}
+                                             : std::filesystem::current_path()) /
+            path)
+        .string();
+}
+
 std::string write_run_document(nlohmann::json document, const std::optional<std::string>& output) {
     nlohmann::json& metadata{document.at("metadata")};
     metadata["end_time"] = utc_now(ISO_8601_UTC);
-    const char* invocation_directory{std::getenv("BUILD_WORKING_DIRECTORY")};
-    std::filesystem::path path{output ? *output
-                                      : metadata.at("tool").get<std::string>() + "-" +
-                                            utc_now(FILE_NAME_UTC) + ".json"};
-    if (path.is_relative()) {
-        path = (invocation_directory != nullptr ? std::filesystem::path{invocation_directory}
-                                                : std::filesystem::current_path()) /
-               path;
-    }
+    const std::string path{resolve_invocation_path(
+        output ? *output
+               : metadata.at("tool").get<std::string>() + "-" + utc_now(FILE_NAME_UTC) + ".json")};
     std::ofstream file{path};
     file << document.dump(2) << '\n';
     file.close();
     if (!file) {
-        throw std::runtime_error("cannot write " + path.string());
+        throw std::runtime_error("cannot write " + path);
     }
     std::fprintf(stderr, "wrote %s\n", path.c_str());
-    return path.string();
+    return path;
 }
 
 }  // namespace cujpegxl::tools

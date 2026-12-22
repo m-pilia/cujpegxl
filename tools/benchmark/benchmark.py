@@ -135,12 +135,6 @@ def build_command(bench: pathlib.Path, group: FrameGroup, *, codec: str, iterati
                   warmup: int, device: int, dataset: str, output: pathlib.Path,
                   distance: float = 1.0, quality: int = 90, effort: int = 7,
                   pipeline_depth: int | None = None, profile: bool = False) -> list[str]:
-    if codec in ("libjxl", "gjxl"):
-        cmd = [str(bench), f"--dataset={dataset}", f"--output={output}", codec, str(group.width),
-               str(group.height), str(iterations), str(warmup), str(distance), str(effort)]
-        if codec == "gjxl":
-            cmd.append(str(device))
-        return [*cmd, *map(str, group.files)]
     cmd = [
         str(bench),
         "--codec", codec,
@@ -154,6 +148,8 @@ def build_command(bench: pathlib.Path, group: FrameGroup, *, codec: str, iterati
     if codec == "cujpegxl":
         cmd += ["--distance", str(distance), "--matrix", group.colour.matrix,
                 "--range", group.colour.range, "--siting", group.colour.siting]
+    elif codec in ("libjxl", "gjxl"):
+        cmd += ["--distance", str(distance), "--effort", str(effort)]
     else:
         cmd += ["--quality", str(quality)]
     if pipeline_depth is not None:

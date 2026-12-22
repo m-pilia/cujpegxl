@@ -33,10 +33,13 @@ nlohmann::json file_manifest(const std::vector<std::string>& paths);
 nlohmann::json dataset_metadata(const std::optional<std::string>& name,
                                 const std::vector<std::string>& paths);
 
+// Relative paths resolve against the directory `bazel run` was invoked from (the
+// working directory otherwise).
+std::string resolve_invocation_path(const std::string& path);
+
 // Sets the end time of `document`'s metadata and writes it to `output`, or to
-// <tool>-<UTC time>.json if none. Relative paths resolve against the directory
-// `bazel run` was invoked from (the working directory otherwise). Returns the
-// path written and prints it on stderr.
+// <tool>-<UTC time>.json if none, resolved with resolve_invocation_path. Returns
+// the path written and prints it on stderr.
 std::string write_run_document(nlohmann::json document, const std::optional<std::string>& output);
 
 }  // namespace cujpegxl::tools

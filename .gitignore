@@ -2,6 +2,8 @@
 
 /tmp/*
 
+benchmark-*.json
+
 # Bazel
 /bazel-*
 examples/*/bazel-*

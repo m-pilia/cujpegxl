@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 load("@cujpegxl_pip//:requirements.bzl", "requirement")
-load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("//toolchains/tests:jetson_binary.bzl", "jetson_binary")
 
@@ -16,12 +16,41 @@ cc_library(
 )
 
 cc_library(
-    name = "rgb_bench_driver",
-    srcs = ["rgb_bench_driver.cc"],
-    hdrs = ["rgb_bench_driver.h"],
+    name = "bench_options",
+    srcs = ["bench_options.cc"],
+    hdrs = ["bench_options.h"],
+)
+
+cc_test(
+    name = "bench_options_test",
+    size = "small",
+    srcs = ["bench_options_test.cc"],
     deps = [
+        ":bench_options",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "bench_run",
+    srcs = ["bench_run.cc"],
+    hdrs = ["bench_run.h"],
+    deps = [
+        ":bench_options",
         ":benchmark_stats",
         "//tools/metadata:run_metadata",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "bench_run_test",
+    size = "small",
+    srcs = ["bench_run_test.cc"],
+    deps = [
+        ":bench_options",
+        ":bench_run",
+        "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],
 )
@@ -45,7 +74,8 @@ cc_binary(
     srcs = ["encode_bench.cc"],
     tags = ["gpu"],
     deps = [
-        ":benchmark_stats",
+        ":bench_options",
+        ":bench_run",
         ":nvjpeg_encoder",
         "//src:device_support",
         "//src:frame_encoder",
@@ -95,7 +125,8 @@ cc_binary(
     srcs = ["rgb_bench.cc"],
     tags = ["gpu"],
     deps = [
-        ":rgb_bench_driver",
+        ":bench_options",
+        ":bench_run",
         "//tools/metadata:libjxl_version",
         "//tools/metadata:run_metadata",
         "@gjxl",

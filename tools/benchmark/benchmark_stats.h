@@ -30,7 +30,6 @@ Stats compute_stats(const std::vector<double>& times_us);
 void print_stats(const Stats& stats, std::string_view codec);
 // The run document row of one benchmark invocation, without the codec settings.
 nlohmann::json bench_row(std::string_view codec, std::uint32_t width, std::uint32_t height,
-                         std::size_t images, std::int32_t iterations, std::int32_t warmup,
-                         const Stats& stats);
+                         std::size_t images, std::size_t warmup, const Stats& stats);
 
 }  // namespace benchmark_stats
