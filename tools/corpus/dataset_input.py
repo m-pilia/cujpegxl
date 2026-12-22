@@ -45,8 +45,9 @@ def add_arguments(parser: argparse.ArgumentParser, resolution_flag: str) -> None
         dest="resolution",
         choices=cp.RESOLUTIONS,
         default=None,
-        help="Rung the 4K PNG masters are downscaled to, or native to use the PNGs "
-        f"at their own size (default: {DEFAULT_RESOLUTION}).",
+        help="Rung the 4K images or frames are downscaled to, or native to use them at "
+        f"their own size (default: {DEFAULT_RESOLUTION} for PNGs, native for --yuv, which "
+        f"takes {' or '.join(cp.SEQUENCE_RESOLUTIONS)}).",
     )
     sequences = parser.add_argument_group(
         "raw sequences", "Frames of raw 8-bit I420 files, in place of PNG images.")
@@ -76,8 +77,8 @@ def from_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Data
         return Dataset(sources, run_document.dataset_metadata(
             data_dir, [source.path for source in sources]))
 
-    if args.data_dir is not None or args.resolution not in (None, cp.NATIVE):
-        parser.error("--yuv frames are used at their own size, without --data-dir or a rung")
+    if args.data_dir is not None:
+        parser.error("--yuv and --data-dir are mutually exclusive")
     if args.dims is None or args.frames is None:
         parser.error("--yuv needs --dims and --frames")
     first, count = args.frames
@@ -89,7 +90,8 @@ def from_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Data
                                                         ("siting", args.siting))
                           if value is not None})
     try:
-        sources = cp.yuv_sources(args.yuv, width, height, first, count, colour)
+        sources = cp.yuv_sources(args.yuv, width, height, first, count, colour,
+                                 args.resolution or cp.NATIVE)
     except ValueError as error:
         parser.error(str(error))
     metadata = run_document.dataset_metadata(args.yuv[0].parent, args.yuv)

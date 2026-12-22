@@ -60,6 +60,17 @@ ATTRIBUTIONS_NAME = "ATTRIBUTIONS.txt"
 Fetch = Callable[[str], bytes]
 
 
+@dataclasses.dataclass(frozen=True)
+class Asset:
+    source: str
+    name: str
+    rung: str
+    width: int
+    height: int
+    nv12_bytes: int
+    sha256: str
+
+
 @dataclasses.dataclass
 class _RateLimiter:
     """Tracks the client-wide streak of consecutive 429/503 responses."""
@@ -171,7 +182,7 @@ def build_master(source_path: pathlib.Path, dest_path: pathlib.Path) -> None:
 
 def _reusable_asset(
     manifest_entries: Iterable[dict], source_name: str, rung: cp.Rung, out_dir: pathlib.Path
-) -> cp.Asset | None:
+) -> Asset | None:
     for entry in manifest_entries:
         if entry["rung"] != rung.name or entry["source"] != source_name:
             continue
@@ -179,14 +190,21 @@ def _reusable_asset(
             continue
         frame = out_dir / entry["name"]
         if frame.exists() and _hash_file(frame, "sha256") == entry["sha256"]:
-            return cp.Asset(**entry)
+            return Asset(**entry)
     return None
 
 
-def build_nv12(master_path: pathlib.Path, rung: cp.Rung, out_dir: pathlib.Path) -> cp.Asset:
-    rgb = cp.load_rgb(master_path)
-    assert rgb.shape[:2] == (cp.FULL_4K_HEIGHT, cp.FULL_4K_WIDTH), master_path
-    return cp.build_asset(master_path, rgb, rung, out_dir)
+def build_nv12(master_path: pathlib.Path, rung: cp.Rung, out_dir: pathlib.Path) -> Asset:
+    path, frame = cp.write_nv12(cp.PngSource(master_path, rung.name), out_dir)
+    return Asset(
+        source=master_path.name,
+        name=path.name,
+        rung=rung.name,
+        width=frame.width,
+        height=frame.height,
+        nv12_bytes=len(frame.data),
+        sha256=hashlib.sha256(frame.data).hexdigest(),
+    )
 
 
 def _download_all(
@@ -240,7 +258,7 @@ def prepare(
         for entry in existing
         if entry["rung"] != rung.name and entry["source"] in source_names
     ]
-    assets = [cp.Asset(**entry) for entry in kept]
+    assets = [Asset(**entry) for entry in kept]
     reused = 0
     for index, master in enumerate(masters):
         asset = _reusable_asset(existing, master.name, rung, out_dir)

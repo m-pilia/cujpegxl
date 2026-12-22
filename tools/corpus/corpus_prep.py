@@ -1,26 +1,21 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Generate the ladder-resolution NV12 test corpus from source RGB frames.
+"""NV12 frames from PNG images and raw 4:2:0 sequences, and their RGB.
 
-For every source frame and every rung of the fixed resolution ladder the tool
-produces a raw NV12 (BT.709, full range, 4:2:0) buffer that can be uploaded
-directly as a device input, plus a manifest recording geometry and a SHA-256
-checksum so CI can prove the generation is reproducible.
-
-Conventions (a defined encoder input, not a perceptual master):
+Conventions for images (a defined encoder input, not a perceptual master):
   * downscale: integer box-average in 8-bit sRGB (gamma) space;
   * matrix:    BT.709, full range (0-255), round-to-nearest (half to even);
   * chroma:    4:2:0 by 2x2 box average of the full-resolution chroma planes;
   * layout:    Y plane, then interleaved Cb/Cr (NV12).
+
+Sequences keep their colour description and are downscaled on their 4:2:0 planes,
+rounding once in the same way.
 """
 
 from __future__ import annotations
 
-import argparse
 import dataclasses
-import hashlib
-import json
 import pathlib
 
 import numpy as np
@@ -54,6 +49,8 @@ LADDER: tuple[Rung, ...] = (
 # 4K master to a rung.
 NATIVE: str = "native"
 RESOLUTIONS: tuple[str, ...] = (*(rung.name for rung in LADDER), NATIVE)
+SEQUENCE_RESOLUTIONS: tuple[str, ...] = ("1080p", NATIVE)
+
 
 def rung_by_name(name: str) -> Rung:
     for rung in LADDER:
@@ -79,6 +76,9 @@ RANGES: tuple[str, ...] = ("full", "limited")
 # siting: centred between two pixels or co-sited with the left one.
 _CHROMA_OFFSETS = {"center": 0.25, "left": 0.5}
 SITINGS: tuple[str, ...] = tuple(_CHROMA_OFFSETS)
+# The weights of two horizontally adjacent chroma samples in the sample that
+# replaces them at half the size, which keep the siting relative to the luma.
+_CHROMA_HALVING_WEIGHTS = {"center": (0.5, 0.5), "left": (0.75, 0.25)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,18 +142,26 @@ def _chroma_420(plane: np.ndarray) -> np.ndarray:
     return _round_u8(padded.reshape(rows // 2, 2, columns // 2, 2).mean(axis=(1, 3)))
 
 
+def _nv12_bytes(luma: np.ndarray, cb: np.ndarray, cr: np.ndarray) -> bytes:
+    chroma = np.empty((cb.shape[0], 2 * cb.shape[1]), dtype=np.uint8)
+    chroma[:, 0::2] = cb
+    chroma[:, 1::2] = cr
+    return luma.tobytes() + chroma.tobytes()
+
+
+def _halve_chroma(plane: np.ndarray, siting: str) -> np.ndarray:
+    height, width = plane.shape
+    rows = plane.reshape(height // 2, 2, width // 2, 2).mean(axis=1)
+    return _round_u8(rows @ np.array(_CHROMA_HALVING_WEIGHTS[siting]))
+
+
 def rgb_to_nv12(rgb: np.ndarray) -> bytes:
     pixels = rgb.astype(np.float64)
 
     luma = _round_u8(pixels @ RGB_TO_Y)
     cb = _chroma_420(pixels @ RGB_TO_CB + 128.0)
     cr = _chroma_420(pixels @ RGB_TO_CR + 128.0)
-
-    chroma = np.empty((cb.shape[0], 2 * cb.shape[1]), dtype=np.uint8)
-    chroma[:, 0::2] = cb
-    chroma[:, 1::2] = cr
-
-    return luma.tobytes() + chroma.tobytes()
+    return _nv12_bytes(luma, cb, cr)
 
 
 def _linear_upsample(plane: np.ndarray, height: int, width: int, siting: str) -> np.ndarray:
@@ -209,6 +217,12 @@ class Nv12Frame:
         return nv12_to_rgb(self.data, self.width, self.height, self.colour)
 
 
+def _require_4k(name: str, resolution: str, width: int, height: int) -> None:
+    if (width, height) != (FULL_4K_WIDTH, FULL_4K_HEIGHT):
+        raise ValueError(f"{name}: a {resolution} master must be "
+                         f"{FULL_4K_WIDTH}x{FULL_4K_HEIGHT}, got {width}x{height}")
+
+
 @dataclasses.dataclass(frozen=True)
 class PngSource:
     """A PNG image, at its own size (NATIVE) or as the 4K master of a rung."""
@@ -224,28 +238,40 @@ class PngSource:
     def stem(self) -> str:
         return self.path.stem
 
-    def load(self) -> Nv12Frame:
+    def original_rgb(self) -> np.ndarray:
+        """The pixels at `resolution`, before their conversion to 4:2:0."""
         rgb = load_rgb(self.path)
-        if self.resolution != NATIVE:
-            height, width, _ = rgb.shape
-            if (width, height) != (FULL_4K_WIDTH, FULL_4K_HEIGHT):
-                raise ValueError(f"{self.name}: a {self.resolution} master must be "
-                                 f"{FULL_4K_WIDTH}x{FULL_4K_HEIGHT}, got {width}x{height}")
-            rgb = box_downscale(rgb, rung_by_name(self.resolution).factor)
+        if self.resolution == NATIVE:
+            return rgb
+        height, width, _ = rgb.shape
+        _require_4k(self.name, self.resolution, width, height)
+        return box_downscale(rgb, rung_by_name(self.resolution).factor)
+
+    def load(self) -> Nv12Frame:
+        rgb = self.original_rgb()
         return Nv12Frame(rgb_to_nv12(rgb), rgb.shape[1], rgb.shape[0], Colour())
 
 
 @dataclasses.dataclass(frozen=True)
 class YuvSource:
-    """Frame `index` of a raw 8-bit I420 sequence: Y, Cb and Cr planes per frame."""
+    """Frame `index` of a raw 8-bit I420 sequence: Y, Cb and Cr planes per frame.
+
+    `width` and `height` are those of the file, before the downscale to `resolution`.
+    """
 
     path: pathlib.Path
     index: int
     width: int
     height: int
     colour: Colour
+    resolution: str = NATIVE
 
-    resolution = NATIVE
+    def __post_init__(self) -> None:
+        if self.resolution not in SEQUENCE_RESOLUTIONS:
+            raise ValueError(f"no {self.resolution} downscale of 4:2:0 frames; "
+                             f"known: {list(SEQUENCE_RESOLUTIONS)}")
+        if self.resolution != NATIVE:
+            _require_4k(self.name, self.resolution, self.width, self.height)
 
     @property
     def name(self) -> str:
@@ -262,14 +288,15 @@ class YuvSource:
             data = handle.read(frame_bytes)
         if len(data) != frame_bytes:
             raise ValueError(f"{self.path} ends within frame {self.index}")
+        samples = np.frombuffer(data, dtype=np.uint8)
         luma_bytes = self.width * self.height
-        chroma_rows = (self.height + 1) // 2
-        cb, cr = np.frombuffer(data, dtype=np.uint8, offset=luma_bytes).reshape(2, chroma_rows, -1)
-        chroma = np.empty((chroma_rows, 2 * cb.shape[1]), dtype=np.uint8)
-        chroma[:, 0::2] = cb
-        chroma[:, 1::2] = cr
-        return Nv12Frame(data[:luma_bytes] + chroma.tobytes(), self.width, self.height,
-                         self.colour)
+        luma = samples[:luma_bytes].reshape(self.height, self.width)
+        cb, cr = samples[luma_bytes:].reshape(2, (self.height + 1) // 2, -1)
+        if self.resolution != NATIVE:
+            luma = box_downscale(luma[..., np.newaxis], rung_by_name(self.resolution).factor)
+            cb, cr = (_halve_chroma(plane, self.colour.siting) for plane in (cb, cr))
+        height, width = luma.shape[:2]
+        return Nv12Frame(_nv12_bytes(luma, cb, cr), width, height, self.colour)
 
 
 Source = PngSource | YuvSource
@@ -280,8 +307,10 @@ def png_sources(data_dir: pathlib.Path, resolution: str) -> list[PngSource]:
 
 
 def yuv_sources(paths: list[pathlib.Path], width: int, height: int, first: int, count: int,
-                colour: Colour) -> list[YuvSource]:
+                colour: Colour, resolution: str = NATIVE) -> list[YuvSource]:
     """Frames first..first+count-1 of each sequence; ValueError if a file lacks any."""
+    if len({path.stem for path in paths}) != len(paths):
+        raise ValueError("the sequence files need distinct names")
     frame_bytes = yuv420_frame_bytes(width, height)
     for path in paths:
         size = path.stat().st_size
@@ -289,74 +318,17 @@ def yuv_sources(paths: list[pathlib.Path], width: int, height: int, first: int, 
             raise ValueError(f"{path}: {size} bytes are not whole {width}x{height} frames")
         if size // frame_bytes < first + count:
             raise ValueError(f"{path} has {size // frame_bytes} frames, not {first + count}")
-    return [YuvSource(path, index, width, height, colour)
+    return [YuvSource(path, index, width, height, colour, resolution)
             for path in paths for index in range(first, first + count)]
 
 
-@dataclasses.dataclass(frozen=True)
-class Asset:
-    source: str
-    name: str
-    rung: str
-    width: int
-    height: int
-    nv12_bytes: int
-    sha256: str
+def frame_stem(source: Source) -> str:
+    """The file name, without suffix, of the frame of `source`."""
+    return f"{source.stem}_{source.resolution}"
 
 
-def write_rung_nv12(source: pathlib.Path, rgb_4k: np.ndarray, rung: Rung,
-                    out_dir: pathlib.Path) -> tuple[pathlib.Path, bytes]:
-    nv12 = rgb_to_nv12(box_downscale(rgb_4k, rung.factor))
-    path = out_dir / f"{source.stem}_{rung.name}.nv12"
-    path.write_bytes(nv12)
-    return path, nv12
-
-
-def build_asset(source: pathlib.Path, rgb_4k: np.ndarray, rung: Rung,
-                out_dir: pathlib.Path) -> Asset:
-    path, nv12 = write_rung_nv12(source, rgb_4k, rung, out_dir)
-    return Asset(
-        source=source.name,
-        name=path.name,
-        rung=rung.name,
-        width=rung.width,
-        height=rung.height,
-        nv12_bytes=len(nv12),
-        sha256=hashlib.sha256(nv12).hexdigest(),
-    )
-
-
-def build_corpus(data_dir: pathlib.Path, out_dir: pathlib.Path) -> dict:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    assets: list[Asset] = []
-    for source in data_frames(data_dir):
-        rgb_4k = load_rgb(source)
-        assert rgb_4k.shape[:2] == (FULL_4K_HEIGHT, FULL_4K_WIDTH), (
-            f"{source.name}: expected 3840x2160, got "
-            f"{rgb_4k.shape[1]}x{rgb_4k.shape[0]}"
-        )
-        for rung in LADDER:
-            assets.append(build_asset(source, rgb_4k, rung, out_dir))
-    return {
-        "colorspace": "bt709",
-        "range": "full",
-        "format": "nv12",
-        "chroma": "420",
-        "assets": [dataclasses.asdict(a) for a in assets],
-    }
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--out-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--manifest", type=pathlib.Path, required=True)
-    args = parser.parse_args(argv)
-
-    manifest = build_corpus(args.data_dir, args.out_dir)
-    args.manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def write_nv12(source: Source, out_dir: pathlib.Path) -> tuple[pathlib.Path, Nv12Frame]:
+    frame = source.load()
+    path = out_dir / f"{frame_stem(source)}.nv12"
+    path.write_bytes(frame.data)
+    return path, frame

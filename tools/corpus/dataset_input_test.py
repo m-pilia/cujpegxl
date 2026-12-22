@@ -49,10 +49,19 @@ class DatasetInputTest(unittest.TestCase):
                          {"width": 3, "height": 3, "first_frame": 1, "frame_count": 2,
                           "matrix": "bt709", "range": "limited", "siting": "left"})
 
+    def test_sequence_downscaled_to_a_rung(self):
+        frame_bytes = cp.yuv420_frame_bytes(3840, 2160)
+        with self.sequence.open("wb") as handle:
+            handle.truncate(frame_bytes)
+        dataset = _dataset(["--yuv", str(self.sequence), "--dims", "3840x2160",
+                            "--frames", "0", "1", "--resolution", "1080p"])
+        self.assertEqual([source.resolution for source in dataset.sources], ["1080p"])
+
     def test_rejects_conflicting_or_incomplete_arguments(self):
         sequence = ["--yuv", str(self.sequence), "--dims", "3x3", "--frames", "0", "1"]
         for argv in (["--matrix", "bt601"],
                      [*sequence, "--resolution", "2160p"],
+                     [*sequence, "--resolution", "1080p"],
                      [*sequence, "--data-dir", str(self.tmp)],
                      ["--yuv", str(self.sequence), "--dims", "3x3"],
                      ["--yuv", str(self.sequence), "--dims", "3x3", "--frames", "2", "2"],

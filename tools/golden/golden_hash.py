@@ -125,9 +125,8 @@ def make_encoder(binary: pathlib.Path, device: int, frames: list[pathlib.Path],
         if key not in nv12_paths:
             rung_dir = nv12_dir / job.rung
             rung_dir.mkdir(parents=True, exist_ok=True)
-            source = sources[job.frame]
-            nv12_paths[key], _ = cp.write_rung_nv12(source, cp.load_rgb(source),
-                                                    cp.rung_by_name(job.rung), rung_dir)
+            nv12_paths[key], _ = cp.write_nv12(cp.PngSource(sources[job.frame], job.rung),
+                                               rung_dir)
         return nv12_paths[key]
 
     def encode(job: Job) -> bytes:

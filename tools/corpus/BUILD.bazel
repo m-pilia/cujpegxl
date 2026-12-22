@@ -15,14 +15,24 @@ py_library(
     ],
 )
 
+py_library(
+    name = "prepare_corpus_lib",
+    srcs = ["prepare_corpus.py"],
+    imports = ["."],
+    deps = [
+        ":corpus_prep_lib",
+        ":dataset_input_lib",
+        "//tools/metadata:run_document",
+    ],
+)
+
 py_binary(
     name = "corpus_prep",
-    srcs = ["corpus_prep.py"],
+    srcs = ["prepare_corpus.py"],
+    data = ["//data:frames"],
+    main = "prepare_corpus.py",
     visibility = ["//visibility:public"],
-    deps = [
-        requirement("numpy"),
-        requirement("pillow"),
-    ],
+    deps = [":prepare_corpus_lib"],
 )
 
 py_library(
@@ -54,6 +64,21 @@ py_test(
     srcs = ["corpus_prep_test.py"],
     deps = [
         ":corpus_prep_lib",
+        requirement("numpy"),
+        requirement("pillow"),
+    ],
+)
+
+py_test(
+    name = "prepare_corpus_test",
+    srcs = ["prepare_corpus_test.py"],
+    tags = [
+        # The instrumented extension cannot be dlopen'd by an uninstrumented CPython
+        "no-sanitizers",
+    ],
+    deps = [
+        ":corpus_prep_lib",
+        ":prepare_corpus_lib",
         requirement("numpy"),
         requirement("pillow"),
     ],

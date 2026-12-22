@@ -136,6 +136,45 @@ class SourcesTest(unittest.TestCase):
                                             112, 116]))
         self.assertEqual((frame.width, frame.height, frame.colour), (3, 3, colour))
 
+    def test_1080p_sequence_frames_average_the_planes(self):
+        rng = np.random.default_rng(0)
+        luma = rng.integers(0, 256, (2160, 3840), dtype=np.uint8)
+        cb, cr = rng.integers(0, 256, (2, 1080, 1920), dtype=np.uint8)
+        path = self.tmp / "seq.yuv"
+        path.write_bytes(luma.tobytes() + cb.tobytes() + cr.tobytes())
+
+        def halved(plane, left, right):
+            # In integers, with weights in quarters (left + right = 4) and each
+            # vertical pair weighted equally: the sum has a denominator of 8.
+            p = plane.astype(np.int64)
+            pairs = p[0::2] + p[1::2]
+            total = left * pairs[:, 0::2] + right * pairs[:, 1::2]
+            quotient, remainder = total // 8, total % 8
+            return quotient + ((remainder > 4) | ((remainder == 4) & (quotient % 2 == 1)))
+
+        for siting, weights in (("center", (2, 2)), ("left", (3, 1))):
+            with self.subTest(siting=siting):
+                colour = cp.Colour(range="limited", siting=siting)
+                [source] = cp.yuv_sources([path], 3840, 2160, 0, 1, colour, "1080p")
+                frame = source.load()
+                self.assertEqual((frame.width, frame.height, frame.colour), (1920, 1080, colour))
+                samples = np.frombuffer(frame.data, dtype=np.uint8)
+                chroma = samples[1920 * 1080:].reshape(540, 960, 2)
+                np.testing.assert_array_equal(samples[:1920 * 1080].reshape(1080, 1920),
+                                              halved(luma, 2, 2))
+                np.testing.assert_array_equal(chroma[..., 0], halved(cb, *weights))
+                np.testing.assert_array_equal(chroma[..., 1], halved(cr, *weights))
+
+    def test_yuv_sources_reject_undefined_downscales(self):
+        for dims, resolution in (((3840, 2160), "720p"), ((1920, 1080), "1080p")):
+            with self.subTest(resolution=resolution), self.assertRaises(ValueError):
+                cp.YuvSource(self.tmp / "seq.yuv", 0, *dims, cp.Colour(), resolution)
+
+    def test_yuv_sources_need_distinct_names(self):
+        paths = [self.tmp / "a" / "seq.yuv", self.tmp / "b" / "seq.yuv"]
+        with self.assertRaises(ValueError):
+            cp.yuv_sources(paths, 3, 3, 0, 1, cp.Colour())
+
     def test_yuv_sources_need_whole_frames(self):
         path = self.tmp / "seq.yuv"
         path.write_bytes(bytes(2 * 17))

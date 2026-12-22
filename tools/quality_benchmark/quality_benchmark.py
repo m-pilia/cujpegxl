@@ -5,11 +5,10 @@
 
 Encodes the images with all three codecs across a quality/distance ladder,
 decodes each output back to RGB, and scores perceptual quality (butteraugli,
-ssimulacra2) and PSNR against a shared reference. The images are PNGs, either
-4K masters downscaled to a --resolution rung (2160p by default, 1080p for the
-eval corpus) with the same integer box downscale the corpus uses, or used at
-their own size (native); or frames of raw I420 sequences (--yuv) with their
-colour description. The reference is the RGB reconstructed from the 4:2:0
+ssimulacra2) and PSNR against a shared reference. The images are PNGs (4K
+masters downscaled to a --resolution rung, 2160p by default, or native: used at
+their own size) or frames of raw I420 sequences (--yuv, native by default or
+downscaled to 1080p) with their colour description. The reference is the RGB reconstructed from the 4:2:0
 signal the GPU encoders see, so the comparison isolates codec distortion from
 the shared chroma subsampling and gives libjxl no full-chroma advantage.
 Chroma is upsampled with the same bilinear kernel the encoder reads it with, so

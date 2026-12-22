@@ -3,8 +3,8 @@
 
 """Benchmark encode time on a set of images.
 
-The images are PNGs (4K masters downscaled to a --rung, or at their own size)
-or frames of raw I420 sequences, converted to NV12 frames. The cujpegxl and
+The images are PNGs or frames of raw I420 sequences (4K masters downscaled to a
+--rung, or at their own size), converted to NV12 frames. The cujpegxl and
 nvJPEG paths use the NV12 frames and exclude input upload from their timed
 window. Libjxl and gjxl receive RGB reconstructed from those same NV12 frames.
 Gjxl uses its public C API, so its timed call includes input conversion,
@@ -114,9 +114,7 @@ def generate_corpus(sources: list[cp.Source], out_dir: pathlib.Path) -> list[Fra
     out_dir.mkdir(parents=True, exist_ok=True)
     groups: dict[tuple[int, int, cp.Colour], list[pathlib.Path]] = {}
     for source in sources:
-        frame = source.load()
-        path = out_dir / f"{source.stem}_{source.resolution}.nv12"
-        path.write_bytes(frame.data)
+        path, frame = cp.write_nv12(source, out_dir)
         groups.setdefault((frame.width, frame.height, frame.colour), []).append(path)
     return [FrameGroup(*key, files) for key, files in groups.items()]
 

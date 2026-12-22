@@ -266,7 +266,7 @@ class ReusableAssetTest(unittest.TestCase):
             frame.write_bytes(payload)
             entry = self._manifest_entry(sha256=hashlib.sha256(payload).hexdigest())
             asset = pd._reusable_asset([entry], "img.png", cp.rung_by_name("1080p"), out_dir)
-            self.assertEqual(asset, cp.Asset(**entry))
+            self.assertEqual(asset, pd.Asset(**entry))
 
     def test_rejects_stale_or_foreign_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
