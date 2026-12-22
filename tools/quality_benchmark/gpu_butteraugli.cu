@@ -52,6 +52,13 @@ enum Plane : std::size_t {
     REFERENCE_PLANES,
 };
 
+enum WorkingPlane : std::size_t {
+    AC_X,
+    AC_Y,
+    ACTIVITY,
+    WORKING_PLANES,
+};
+
 constexpr float SIGMA_OPSIN{as_float(1.2)};
 constexpr float SIGMA_LF{as_float(7.15593339443)};
 constexpr float SIGMA_HF{as_float(3.22489901262)};
@@ -464,10 +471,9 @@ __device__ float maximum_clamp(float v, float max_value) {
     return v < -max_value ? if_neg : (v >= max_value ? if_pos : v);
 }
 
-// libjxl's Subtract into mf and XybLowFreqToVals; the LF planes hold the
-// blurred xyb on entry.
-__global__ void separate_lf_and_mf(const float* __restrict__ xyb, std::size_t pixels,
-                                   float* __restrict__ psycho) {
+// libjxl's Subtract into mf and XybLowFreqToVals; the MF planes hold xyb and
+// the LF planes the blurred xyb on entry.
+__global__ void separate_lf_and_mf(std::size_t pixels, float* __restrict__ psycho) {
     const std::size_t i{thread_index()};
     if (i >= pixels) {
         return;
@@ -475,7 +481,7 @@ __global__ void separate_lf_and_mf(const float* __restrict__ xyb, std::size_t pi
     float lf[3];
     for (std::size_t c{0}; c < 3; ++c) {
         lf[c] = psycho[(LF_X + c) * pixels + i];
-        psycho[(MF_X + c) * pixels + i] = xyb[c * pixels + i] - lf[c];
+        psycho[(MF_X + c) * pixels + i] -= lf[c];
     }
     psycho[LF_X * pixels + i] = lf[0] * LF_TO_VALS_X;
     psycho[LF_Y * pixels + i] = lf[1] * LF_TO_VALS_Y;
@@ -798,11 +804,11 @@ __device__ float mask_color(float c0, float c1, float c2, float mask) {
 }
 
 // libjxl's SetL2Diff of LF, L2Diff of MF B, the mask's error term and
-// CombineChannelsToDiffmap.
+// CombineChannelsToDiffmap. The diffmap replaces the X plane of `ac`.
 __global__ void combine_channels(const float* __restrict__ reference,
-                                 const float* __restrict__ distorted, const float* __restrict__ ac,
+                                 const float* __restrict__ distorted,
                                  const float* __restrict__ blurred_activity, std::size_t pixels,
-                                 float* __restrict__ diffmap) {
+                                 float* __restrict__ ac) {
     const std::size_t i{thread_index()};
     if (i >= pixels) {
         return;
@@ -821,7 +827,7 @@ __global__ void combine_channels(const float* __restrict__ reference,
     const float mask_dc{reference[MASK_DC * pixels + i]};
     const float dc{mask_color((lf_x * lf_x) * W_LF_X, (lf_y * lf_y) * W_LF_Y,
                               (lf_b * lf_b) * W_LF_B, mask_dc)};
-    diffmap[i] = __fsqrt_rn(dc + mask_color(ac[i], ac_y, ac_b, mask_ac));
+    ac[i] = __fsqrt_rn(dc + mask_color(ac[i], ac_y, ac_b, mask_ac));
 }
 
 // libjxl's AddSupersampled2x.
@@ -870,28 +876,23 @@ GpuButteraugli::GpuButteraugli(const std::uint8_t* reference, std::uint32_t widt
     linear_table_ = uploaded(table.data(), table.size());
     const std::size_t pixels{levels_[0].pixels()};
     for (std::size_t level{0}; level < levels_.size(); ++level) {
-        linear_[level] = allocate<float>(3 * levels_[level].pixels());
-        diffmap_[level] = allocate<float>(levels_[level].pixels());
+        working_[level] = allocate<float>(WORKING_PLANES * levels_[level].pixels());
         reference_.push_back(allocate<float>(REFERENCE_PLANES * levels_[level].pixels()));
     }
-    opsin_ = allocate<float>(3 * pixels);
     psycho_ = allocate<float>(PSYCHO_PLANES * pixels);
     row_blurred_ = allocate<float>(pixels);
-    activity_ = allocate<float>(pixels);
-    blurred_activity_ = allocate<float>(pixels);
-    ac_ = allocate<float>(2 * pixels);
     maximum_ = allocate<std::uint32_t>(1);
 
     linearize(reference);
     for (std::size_t level{0}; level < levels_.size(); ++level) {
         const ImageSize size{levels_[level]};
         const DevicePtr<float>& planes{reference_[level]};
+        float* const activity{plane(working_[level], size, ACTIVITY)};
         psycho_image(level, planes.get());
         masking_activity<<<blocks(size.pixels()), THREADS>>>(planes.get(), size.pixels(),
-                                                             std::sqrt(MASK_BIAS), activity_.get());
+                                                             std::sqrt(MASK_BIAS), activity);
         check(cudaGetLastError(), "masking_activity");
-        blur(activity_.get(), size, SIGMA_MASK, row_blurred_.get(),
-             plane(planes, size, BLURRED_ACTIVITY));
+        blur(activity, size, SIGMA_MASK, row_blurred_.get(), plane(planes, size, BLURRED_ACTIVITY));
         reference_masks<<<blocks(size.pixels()), THREADS>>>(plane(planes, size, BLURRED_ACTIVITY),
                                                             size, plane(planes, size, MASK_AC),
                                                             plane(planes, size, MASK_DC));
@@ -910,12 +911,12 @@ double GpuButteraugli::score(const std::uint8_t* distorted) {
     }
     const ImageSize size{levels_[0]};
     if (levels_.size() > 1) {
-        add_supersampled<<<blocks(size.pixels()), THREADS>>>(diffmap_[1].get(), levels_[1], size,
-                                                             diffmap_[0].get());
+        add_supersampled<<<blocks(size.pixels()), THREADS>>>(working_[1].get(), levels_[1], size,
+                                                             working_[0].get());
         check(cudaGetLastError(), "add_supersampled");
     }
     check(cudaMemset(maximum_.get(), 0, sizeof(std::uint32_t)), "cudaMemset");
-    maximum<<<std::min(blocks(size.pixels()), 1024u), THREADS>>>(diffmap_[0].get(), size.pixels(),
+    maximum<<<std::min(blocks(size.pixels()), 1024u), THREADS>>>(working_[0].get(), size.pixels(),
                                                                  maximum_.get());
     check(cudaGetLastError(), "maximum");
     std::uint32_t bits{0};
@@ -926,10 +927,10 @@ double GpuButteraugli::score(const std::uint8_t* distorted) {
 }
 
 void GpuButteraugli::linearize(const std::uint8_t* rgb) {
-    lookup_planar(rgb, linear_table_.get(), levels_[0].pixels(), linear_[0].get());
+    lookup_planar(rgb, linear_table_.get(), levels_[0].pixels(), working_[0].get());
     if (levels_.size() > 1) {
-        subsample<<<blocks(3 * levels_[1].pixels()), THREADS>>>(linear_[0].get(), levels_[0],
-                                                                linear_[1].get(), levels_[1]);
+        subsample<<<blocks(3 * levels_[1].pixels()), THREADS>>>(working_[0].get(), levels_[0],
+                                                                working_[1].get(), levels_[1]);
         check(cudaGetLastError(), "subsample");
     }
 }
@@ -940,16 +941,16 @@ void GpuButteraugli::psycho_image(std::size_t level, float* psycho) {
     const auto at = [&](std::size_t index) { return psycho + index * pixels; };
     const std::int32_t scalar_from{separable5_scalar_from(static_cast<std::int32_t>(size.width))};
     opsin_blur<<<blocks(3 * pixels), THREADS>>>(
-        linear_[level].get(), size, opsin_blur_weights(), scalar_from,
-        size.width >= SEPARABLE5_LANES + SEPARABLE5_RADIUS, opsin_.get());
+        working_[level].get(), size, opsin_blur_weights(), scalar_from,
+        size.width >= SEPARABLE5_LANES + SEPARABLE5_RADIUS, at(MF_X));
     check(cudaGetLastError(), "opsin_blur");
-    opsin_dynamics<<<blocks(pixels), THREADS>>>(linear_[level].get(), pixels, opsin_.get());
+    opsin_dynamics<<<blocks(pixels), THREADS>>>(working_[level].get(), pixels, at(MF_X));
     check(cudaGetLastError(), "opsin_dynamics");
 
     for (std::size_t c{0}; c < 3; ++c) {
-        blur(opsin_.get() + c * pixels, size, SIGMA_LF, row_blurred_.get(), at(LF_X + c));
+        blur(at(MF_X + c), size, SIGMA_LF, row_blurred_.get(), at(LF_X + c));
     }
-    separate_lf_and_mf<<<blocks(pixels), THREADS>>>(opsin_.get(), pixels, psycho);
+    separate_lf_and_mf<<<blocks(pixels), THREADS>>>(pixels, psycho);
     check(cudaGetLastError(), "separate_lf_and_mf");
 
     blur(at(MF_X), size, SIGMA_HF, row_blurred_.get(), at(HF_X));
@@ -969,9 +970,10 @@ void GpuButteraugli::diffmap(std::size_t level) {
     const std::size_t pixels{size.pixels()};
     psycho_image(level, psycho_.get());
 
-    float* const ac_x{ac_.get()};
-    float* const ac_y{ac_.get() + pixels};
-    check(cudaMemset(ac_.get(), 0, 2 * pixels * sizeof(float)), "cudaMemset");
+    float* const ac_x{plane(working_[level], size, AC_X)};
+    float* const ac_y{plane(working_[level], size, AC_Y)};
+    float* const activity{plane(working_[level], size, ACTIVITY)};
+    check(cudaMemset(ac_x, 0, 2 * pixels * sizeof(float)), "cudaMemset");
     malta(level, UHF_Y, false, W_UHF_MALTA, NORM1_UHF, ac_y);
     malta(level, UHF_X, false, W_UHF_MALTA_X, NORM1_UHF_X, ac_x);
     malta(level, HF_Y, true, W_HF_MALTA, NORM1_HF, ac_y);
@@ -979,36 +981,35 @@ void GpuButteraugli::diffmap(std::size_t level) {
     malta(level, MF_Y, true, W_MF_MALTA, NORM1_MF, ac_y);
     malta(level, MF_X, true, W_MF_MALTA_X, NORM1_MF_X, ac_x);
     const float* const reference{reference_[level].get()};
-    l2_differences<<<blocks(pixels), THREADS>>>(reference, psycho_.get(), pixels, ac_.get());
+    l2_differences<<<blocks(pixels), THREADS>>>(reference, psycho_.get(), pixels, ac_x);
     check(cudaGetLastError(), "l2_differences");
 
     masking_activity<<<blocks(pixels), THREADS>>>(psycho_.get(), pixels, std::sqrt(MASK_BIAS),
-                                                  activity_.get());
+                                                  activity);
     check(cudaGetLastError(), "masking_activity");
-    blur(activity_.get(), size, SIGMA_MASK, row_blurred_.get(), blurred_activity_.get());
-    combine_channels<<<blocks(pixels), THREADS>>>(reference, psycho_.get(), ac_.get(),
-                                                  blurred_activity_.get(), pixels,
-                                                  diffmap_[level].get());
+    blur(activity, size, SIGMA_MASK, row_blurred_.get(), activity);
+    combine_channels<<<blocks(pixels), THREADS>>>(reference, psycho_.get(), activity, pixels, ac_x);
     check(cudaGetLastError(), "combine_channels");
 }
 
-void GpuButteraugli::malta(std::size_t level, std::size_t plane, bool low_frequency, double weight,
-                           double norm1, float* ac) {
+void GpuButteraugli::malta(std::size_t level, std::size_t psycho_plane, bool low_frequency,
+                           double weight, double norm1, float* ac) {
     constexpr double MULLI{0.39905817637};
     constexpr double MULLI_LF{0.611612573796};
     const ImageSize size{levels_[level]};
     const std::size_t pixels{size.pixels()};
+    float* const differences{plane(working_[level], size, ACTIVITY)};
     malta_differences<<<blocks(pixels), THREADS>>>(
-        reference_[level].get() + plane * pixels, psycho_.get() + plane * pixels, pixels,
-        malta_weights(weight, norm1, low_frequency ? MULLI_LF : MULLI), activity_.get());
+        plane(reference_[level], size, psycho_plane), plane(psycho_, size, psycho_plane), pixels,
+        malta_weights(weight, norm1, low_frequency ? MULLI_LF : MULLI), differences);
     check(cudaGetLastError(), "malta_differences");
     const dim3 tiles{(size.width + MALTA_TILE_WIDTH - 1) / MALTA_TILE_WIDTH,
                      (size.height + MALTA_TILE_HEIGHT - 1) / MALTA_TILE_HEIGHT};
     const dim3 tile{MALTA_TILE_WIDTH, MALTA_TILE_HEIGHT};
     if (low_frequency) {
-        malta_units<true><<<tiles, tile>>>(activity_.get(), size, ac);
+        malta_units<true><<<tiles, tile>>>(differences, size, ac);
     } else {
-        malta_units<false><<<tiles, tile>>>(activity_.get(), size, ac);
+        malta_units<false><<<tiles, tile>>>(differences, size, ac);
     }
     check(cudaGetLastError(), "malta_units");
 }

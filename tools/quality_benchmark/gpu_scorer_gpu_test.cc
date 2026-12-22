@@ -161,6 +161,19 @@ double libjxl_butteraugli(const Image& reference, const Image& distorted) {
     return jxl::ButteraugliScoreFromDiffmap(map, &params);
 }
 
+std::vector<Scores> score(const Image& reference, const std::vector<Image>& distorted) {
+    std::vector<const std::uint8_t*> images;
+    for (const Image& image : distorted) {
+        images.push_back(image.rgb.data());
+    }
+    return score_images(reference.rgb.data(), images, {reference.width, reference.height}, 0);
+}
+
+std::vector<Image> distortions(const Image& reference) {
+    return {with_noise(reference, 2), with_noise(reference, 40), shifted(reference, 2),
+            box_blurred(reference)};
+}
+
 TEST(Ssimulacra2TablesTest, RecursiveGaussianIsLibjxls) {
     const jxl::RecursiveGaussian expected{jxl::CreateRecursiveGaussian(1.5)};
     const RecursiveGaussian actual{recursive_gaussian(1.5)};
@@ -194,8 +207,7 @@ TEST(Ssimulacra2TablesTest, SrgbToLinearTableIsLibjxlsTransform) {
 
 TEST(GpuScorerTest, IdenticalImagesScorePerfectly) {
     const Image image{textured(64, 48)};
-    GpuScorer scorer{image.rgb.data(), image.width, image.height, 0};
-    const Scores scores{scorer.score(image.rgb.data())};
+    const Scores scores{score(image, {image}).front()};
     EXPECT_EQ(scores.psnr, 99.0);
     EXPECT_EQ(scores.ssimulacra2, 100.0);
     EXPECT_EQ(scores.butteraugli, 0.0);
@@ -210,8 +222,7 @@ TEST(GpuScorerTest, PsnrIsExact) {
     for (std::uint8_t& sample : distorted.rgb) {
         ++sample;
     }
-    GpuScorer scorer{reference.rgb.data(), reference.width, reference.height, 0};
-    EXPECT_EQ(scorer.score(distorted.rgb.data()).psnr, 10.0 * std::log10(255.0 * 255.0));
+    EXPECT_EQ(score(reference, {distorted}).front().psnr, 10.0 * std::log10(255.0 * 255.0));
 }
 
 // Sizes cover odd dimensions at every scale, a pyramid cut short by the
@@ -221,11 +232,11 @@ TEST(GpuScorerTest, Ssimulacra2MatchesLibjxl) {
     for (const auto [width, height] :
          {std::pair<std::uint32_t, std::uint32_t>{640, 360}, {333, 211}, {37, 23}, {7, 40}}) {
         const Image reference{textured(width, height)};
-        GpuScorer scorer{reference.rgb.data(), width, height, 0};
-        for (const Image& distorted : {with_noise(reference, 2), with_noise(reference, 40),
-                                       shifted(reference, 2), box_blurred(reference)}) {
-            EXPECT_NEAR(scorer.score(distorted.rgb.data()).ssimulacra2,
-                        libjxl_ssimulacra2(reference, distorted), TOLERANCE)
+        const std::vector<Image> distorted{distortions(reference)};
+        const std::vector<Scores> scores{score(reference, distorted)};
+        for (std::size_t i{0}; i < distorted.size(); ++i) {
+            EXPECT_NEAR(scores[i].ssimulacra2, libjxl_ssimulacra2(reference, distorted[i]),
+                        TOLERANCE)
                 << width << "x" << height;
         }
     }
@@ -243,12 +254,11 @@ TEST(GpuScorerTest, ButteraugliMatchesLibjxl) {
                                        {9, 30},
                                        {7, 40}}) {
         const Image reference{textured(width, height)};
-        GpuScorer scorer{reference.rgb.data(), width, height, 0};
-        for (const Image& distorted : {with_noise(reference, 2), with_noise(reference, 40),
-                                       shifted(reference, 2), box_blurred(reference)}) {
-            const double expected{libjxl_butteraugli(reference, distorted)};
-            EXPECT_NEAR(scorer.score(distorted.rgb.data()).butteraugli, expected,
-                        RELATIVE_TOLERANCE * expected)
+        const std::vector<Image> distorted{distortions(reference)};
+        const std::vector<Scores> scores{score(reference, distorted)};
+        for (std::size_t i{0}; i < distorted.size(); ++i) {
+            const double expected{libjxl_butteraugli(reference, distorted[i])};
+            EXPECT_NEAR(scores[i].butteraugli, expected, RELATIVE_TOLERANCE * expected)
                 << width << "x" << height;
         }
     }

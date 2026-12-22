@@ -223,10 +223,9 @@ def decode_image(job: ImageJob) -> list[np.ndarray]:
 
 def score_image(job: ImageJob, decoded: list[np.ndarray], device: int) -> list[Row]:
     """Complete the rows of `job` with the GPU metrics of its `decoded` images."""
-    scorer = pygpumetrics.Scorer(job.reference, device)
     rows = []
-    for e, rgb in zip(job.encoded, decoded, strict=True):
-        scores = scorer.score(rgb)
+    for e, scores in zip(job.encoded, pygpumetrics.score(job.reference, decoded, device),
+                         strict=True):
         rows.append(Row(
             image=job.image,
             resolution=job.resolution,

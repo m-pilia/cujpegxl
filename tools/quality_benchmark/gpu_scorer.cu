@@ -9,10 +9,13 @@
 #include "gpu_scorer.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 
 #include "cuda_common.cuh"
+#include "gpu_butteraugli.h"
+#include "ssimulacra2_tables.h"
 
 namespace cujpegxl::tools {
 namespace {
@@ -154,11 +157,6 @@ constexpr std::array<double, 108> WEIGHTS{0.0,
                                           0.0,
                                           0.00010854057858411537};
 
-int selected(int device) {
-    check(cudaSetDevice(device), "cudaSetDevice");
-    return device;
-}
-
 __global__ void downsample(const float* __restrict__ in, std::uint32_t in_width,
                            std::uint32_t in_height, float* __restrict__ out,
                            std::uint32_t out_width, std::uint32_t out_height) {
@@ -206,8 +204,9 @@ __device__ float absorb(float m0, float m1, float m2, float r, float g, float b,
     return cube_root_and_add(fmaxf(mixed, 0.0f), neg_bias_cbrt);
 }
 
-__global__ void linear_to_positive_xyb(const float* __restrict__ linear, std::size_t pixels,
-                                       float neg_bias_cbrt, float* __restrict__ xyb) {
+// `xyb` may be `linear`.
+__global__ void linear_to_positive_xyb(const float* linear, std::size_t pixels, float neg_bias_cbrt,
+                                       float* xyb) {
     const std::size_t i{thread_index()};
     if (i >= pixels) {
         return;
@@ -499,41 +498,72 @@ double ssimulacra2(const std::vector<double>& partials, const std::vector<std::s
     return score > 0 ? 100.0 - 10.0 * std::pow(score, 0.6276336467831387) : 100.0;
 }
 
-}  // namespace
+// SSIMULACRA2 of interleaved 8-bit sRGB images in device memory to one
+// reference held on the current device.
+class Ssimulacra2 {
+public:
+    Ssimulacra2(const std::uint8_t* reference, ImageSize size);
 
-GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::uint32_t height,
-                     int device)
-    : device_{selected(device)},
-      size_{width, height},
-      gaussian_{recursive_gaussian(SIGMA)},
-      reference_rgb_{uploaded(reference, 3 * size_.pixels())},
-      butteraugli_{reference_rgb_.get(), width, height} {
-    assert(width > 0 && height > 0);
+    double score(const std::uint8_t* distorted);
+
+private:
+    // Each buffer holds the three planes of one scale.
+    struct ReferenceScale {
+        DevicePtr<float> xyb;
+        DevicePtr<float> mu;
+        DevicePtr<float> sigma_sq;
+    };
+
+    float* linear(std::size_t scale) const { return linear_[scale % 2].get(); }
+    // Fills linear(0).
+    void load_linear(const std::uint8_t* rgb);
+    // Fills `xyb`, which may be linear(scale), from linear(scale), after
+    // downsampling the latter to linear(scale + 1).
+    void positive_xyb(std::size_t scale, float* xyb);
+    template <typename Source>
+    void blur(const Source& source, ImageSize size, float* out);
+
+    std::vector<ImageSize> scales_;
+    RecursiveGaussian gaussian_;
+    DevicePtr<float> srgb_to_linear_;
+    std::vector<ReferenceScale> reference_;
+    // Ping-pong buffers for consecutive scales of the linear image.
+    std::array<DevicePtr<float>, 2> linear_;
+    DevicePtr<float> mu_;
+    DevicePtr<float> sigma_sq_;
+    DevicePtr<float> sigma_cross_;
+    DevicePtr<float> row_blurred_;
+    DevicePtr<double> partial_sums_;
+};
+
+Ssimulacra2::Ssimulacra2(const std::uint8_t* reference, ImageSize size)
+    : gaussian_{recursive_gaussian(SIGMA)} {
     // The row blur's window must hold the 2 * radius + 4 columns of one step.
     assert(2 * gaussian_.radius + 4 <= WARP);
-    for (ImageSize size{size_}; scales_.size() < NUM_SCALES && size.width >= MIN_SCALE_SIZE &&
-                                size.height >= MIN_SCALE_SIZE;) {
+    const std::size_t pixels{size.pixels()};
+    while (scales_.size() < NUM_SCALES && size.width >= MIN_SCALE_SIZE &&
+           size.height >= MIN_SCALE_SIZE) {
         if (!scales_.empty()) {
             size = {(size.width + 1) / 2, (size.height + 1) / 2};
         }
         scales_.push_back(size);
     }
+    if (scales_.empty()) {
+        return;
+    }
 
     const std::array<float, 256> table{srgb_to_linear_table()};
     srgb_to_linear_ = uploaded(table.data(), table.size());
-    const std::size_t pixels{size_.pixels()};
-    distorted_rgb_ = allocate<std::uint8_t>(3 * pixels);
-    linear_[0] = allocate<float>(3 * pixels);
-    linear_[1] = allocate<float>(3 * ImageSize{(width + 1) / 2, (height + 1) / 2}.pixels());
-    xyb_ = allocate<float>(3 * pixels);
+    for (std::size_t scale{0}; scale < std::min(scales_.size(), linear_.size()); ++scale) {
+        linear_[scale] = allocate<float>(3 * scales_[scale].pixels());
+    }
     mu_ = allocate<float>(3 * pixels);
     sigma_sq_ = allocate<float>(3 * pixels);
     sigma_cross_ = allocate<float>(3 * pixels);
     row_blurred_ = allocate<float>(3 * pixels);
     partial_sums_ = allocate<double>(NUM_SCALES * PARTIALS_PER_SCALE);
-    squared_error_ = allocate<unsigned long long>(1);
 
-    load_linear(reference_rgb_.get());
+    load_linear(reference);
     for (std::size_t scale{0}; scale < scales_.size(); ++scale) {
         const std::size_t samples{3 * scales_[scale].pixels()};
         ReferenceScale& planes{reference_.emplace_back(ReferenceScale{
@@ -545,27 +575,23 @@ GpuScorer::GpuScorer(const std::uint8_t* reference, std::uint32_t width, std::ui
     check(cudaDeviceSynchronize(), "reference pyramid");
 }
 
-Scores GpuScorer::score(const std::uint8_t* distorted) {
-    check(cudaSetDevice(device_), "cudaSetDevice");
-    check(cudaMemcpy(distorted_rgb_.get(), distorted, 3 * size_.pixels(), cudaMemcpyHostToDevice),
-          "cudaMemcpy");
-    load_linear(distorted_rgb_.get());
-    check(cudaMemset(squared_error_.get(), 0, sizeof(unsigned long long)), "cudaMemset");
-    squared_error<<<PSNR_BLOCKS, THREADS>>>(reference_rgb_.get(), distorted_rgb_.get(),
-                                            3 * size_.pixels(), squared_error_.get());
-    check(cudaGetLastError(), "squared_error");
-
+double Ssimulacra2::score(const std::uint8_t* distorted) {
+    if (scales_.empty()) {
+        return ssimulacra2({}, {});
+    }
+    load_linear(distorted);
     std::vector<std::size_t> pixels{};
     for (std::size_t scale{0}; scale < scales_.size(); ++scale) {
         const ImageSize size{scales_[scale]};
         const ReferenceScale& reference{reference_[scale]};
-        positive_xyb(scale, xyb_.get());
-        blur(Plain{xyb_.get()}, size, mu_.get());
-        blur(Product{xyb_.get(), xyb_.get()}, size, sigma_sq_.get());
-        blur(Product{reference.xyb.get(), xyb_.get()}, size, sigma_cross_.get());
+        float* const xyb{linear(scale)};
+        positive_xyb(scale, xyb);
+        blur(Plain{xyb}, size, mu_.get());
+        blur(Product{xyb, xyb}, size, sigma_sq_.get());
+        blur(Product{reference.xyb.get(), xyb}, size, sigma_cross_.get());
         error_sums<<<dim3{SUM_BLOCKS, 3}, THREADS>>>(
-            reference.xyb.get(), reference.mu.get(), reference.sigma_sq.get(), xyb_.get(),
-            mu_.get(), sigma_sq_.get(), sigma_cross_.get(), size.pixels(),
+            reference.xyb.get(), reference.mu.get(), reference.sigma_sq.get(), xyb, mu_.get(),
+            sigma_sq_.get(), sigma_cross_.get(), size.pixels(),
             partial_sums_.get() + scale * PARTIALS_PER_SCALE);
         check(cudaGetLastError(), "error_sums");
         pixels.push_back(size.pixels());
@@ -575,35 +601,28 @@ Scores GpuScorer::score(const std::uint8_t* distorted) {
     check(cudaMemcpy(partials.data(), partial_sums_.get(), partials.size() * sizeof(double),
                      cudaMemcpyDeviceToHost),
           "cudaMemcpy");
-    unsigned long long total_squared_error{0};
-    check(cudaMemcpy(&total_squared_error, squared_error_.get(), sizeof(total_squared_error),
-                     cudaMemcpyDeviceToHost),
-          "cudaMemcpy");
-    return Scores{.psnr = psnr(total_squared_error, 3 * size_.pixels()),
-                  .ssimulacra2 = ssimulacra2(partials, pixels),
-                  .butteraugli = butteraugli_.score(distorted_rgb_.get())};
+    return ssimulacra2(partials, pixels);
 }
 
-void GpuScorer::load_linear(const std::uint8_t* rgb) {
-    lookup_planar(rgb, srgb_to_linear_.get(), size_.pixels(), linear_[0].get());
+void Ssimulacra2::load_linear(const std::uint8_t* rgb) {
+    lookup_planar(rgb, srgb_to_linear_.get(), scales_[0].pixels(), linear(0));
 }
 
-void GpuScorer::positive_xyb(std::size_t scale, float* xyb) {
+void Ssimulacra2::positive_xyb(std::size_t scale, float* xyb) {
     const ImageSize size{scales_[scale]};
-    if (scale > 0) {
-        const ImageSize previous{scales_[scale - 1]};
-        downsample<<<blocks(3 * size.pixels()), THREADS>>>(
-            linear_[(scale - 1) % 2].get(), previous.width, previous.height,
-            linear_[scale % 2].get(), size.width, size.height);
+    if (scale + 1 < scales_.size()) {
+        const ImageSize next{scales_[scale + 1]};
+        downsample<<<blocks(3 * next.pixels()), THREADS>>>(
+            linear(scale), size.width, size.height, linear(scale + 1), next.width, next.height);
         check(cudaGetLastError(), "downsample");
     }
-    linear_to_positive_xyb<<<blocks(size.pixels()), THREADS>>>(
-        linear_[scale % 2].get(), size.pixels(), -std::cbrt(OPSIN_BIAS), xyb);
+    linear_to_positive_xyb<<<blocks(size.pixels()), THREADS>>>(linear(scale), size.pixels(),
+                                                               -std::cbrt(OPSIN_BIAS), xyb);
     check(cudaGetLastError(), "linear_to_positive_xyb");
 }
 
 template <typename Source>
-void GpuScorer::blur(const Source& source, ImageSize size, float* out) {
+void Ssimulacra2::blur(const Source& source, ImageSize size, float* out) {
     constexpr std::uint32_t ROWS_PER_BLOCK{ROW_WARPS * WARP};
     const std::uint32_t rows{3 * size.height};
     blur_rows<<<(rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, ROWS_PER_BLOCK>>>(
@@ -612,6 +631,50 @@ void GpuScorer::blur(const Source& source, ImageSize size, float* out) {
     blur_columns<<<blocks(3 * static_cast<std::size_t>(size.width)), THREADS>>>(
         row_blurred_.get(), size.width, static_cast<std::int32_t>(size.height), gaussian_, out);
     check(cudaGetLastError(), "blur_columns");
+}
+
+void upload(const std::uint8_t* rgb, ImageSize size, std::uint8_t* device) {
+    check(cudaMemcpy(device, rgb, 3 * size.pixels(), cudaMemcpyHostToDevice), "cudaMemcpy");
+}
+
+double psnr(const std::uint8_t* reference, const std::uint8_t* distorted, ImageSize size,
+            unsigned long long* device_total) {
+    const std::size_t samples{3 * size.pixels()};
+    check(cudaMemset(device_total, 0, sizeof(*device_total)), "cudaMemset");
+    squared_error<<<PSNR_BLOCKS, THREADS>>>(reference, distorted, samples, device_total);
+    check(cudaGetLastError(), "squared_error");
+    unsigned long long total{0};
+    check(cudaMemcpy(&total, device_total, sizeof(total), cudaMemcpyDeviceToHost), "cudaMemcpy");
+    return psnr(total, samples);
+}
+
+}  // namespace
+
+std::vector<Scores> score_images(const std::uint8_t* reference,
+                                 const std::vector<const std::uint8_t*>& distorted, ImageSize size,
+                                 int device) {
+    assert(size.width > 0 && size.height > 0);
+    check(cudaSetDevice(device), "cudaSetDevice");
+    std::vector<Scores> scores(distorted.size());
+    const DevicePtr<std::uint8_t> rgb{uploaded(reference, 3 * size.pixels())};
+    // Each metric holds several times the images' size on the device, so they
+    // run one after the other over all images.
+    {
+        GpuButteraugli butteraugli{rgb.get(), size.width, size.height};
+        for (std::size_t i{0}; i < distorted.size(); ++i) {
+            upload(distorted[i], size, rgb.get());
+            scores[i].butteraugli = butteraugli.score(rgb.get());
+        }
+    }
+    const DevicePtr<std::uint8_t> reference_rgb{uploaded(reference, 3 * size.pixels())};
+    const DevicePtr<unsigned long long> squared_error{allocate<unsigned long long>(1)};
+    Ssimulacra2 ssimulacra2{reference_rgb.get(), size};
+    for (std::size_t i{0}; i < distorted.size(); ++i) {
+        upload(distorted[i], size, rgb.get());
+        scores[i].psnr = psnr(reference_rgb.get(), rgb.get(), size, squared_error.get());
+        scores[i].ssimulacra2 = ssimulacra2.score(rgb.get());
+    }
+    return scores;
 }
 
 }  // namespace cujpegxl::tools

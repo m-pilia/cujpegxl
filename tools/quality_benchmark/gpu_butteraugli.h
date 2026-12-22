@@ -25,30 +25,29 @@ public:
     double score(const std::uint8_t* distorted);
 
 private:
-    // Fills linear_ for every level.
+    // Fills working_ with the linear image for every level.
     void linearize(const std::uint8_t* rgb);
-    // Fills the PsychoImage planes of `psycho` from linear_[level].
+    // Fills the PsychoImage planes of `psycho` from the linear image in
+    // working_[level], which is not needed afterwards.
     void psycho_image(std::size_t level, float* psycho);
-    // Fills diffmap_[level] from psycho_ against the reference.
+    // Replaces the linear image in working_[level] with its diffmap against the
+    // reference, in the first plane.
     void diffmap(std::size_t level);
     // Adds a Malta difference of one channel of the reference and psycho_ to
     // `ac`.
-    void malta(std::size_t level, std::size_t plane, bool low_frequency, double weight,
+    void malta(std::size_t level, std::size_t psycho_plane, bool low_frequency, double weight,
                double norm1, float* ac);
 
     // Full resolution, then 2x subsampled when that is large enough. Empty
     // when the image is too small to score.
     std::vector<ImageSize> levels_;
     DevicePtr<float> linear_table_;
-    std::array<DevicePtr<float>, 2> linear_;
+    // Three planes per level, holding in turn the linear image and the
+    // intermediate differences and masking activity.
+    std::array<DevicePtr<float>, 2> working_;
     std::vector<DevicePtr<float>> reference_;
-    DevicePtr<float> opsin_;
     DevicePtr<float> psycho_;
     DevicePtr<float> row_blurred_;
-    DevicePtr<float> activity_;
-    DevicePtr<float> blurred_activity_;
-    DevicePtr<float> ac_;
-    std::array<DevicePtr<float>, 2> diffmap_;
     DevicePtr<std::uint32_t> maximum_;
 };
 

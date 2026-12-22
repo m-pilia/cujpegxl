@@ -93,7 +93,7 @@ class DecodeJpegTest(unittest.TestCase):
 class MetricContractTest(unittest.TestCase):
     def test_identical_images_score_as_a_perfect_match(self) -> None:
         img = _gradient(64, 64)
-        scores = pygpumetrics.Scorer(img).score(img)
+        [scores] = pygpumetrics.score(img, [img])
         self.assertEqual(scores.psnr, 99.0)
         self.assertEqual(scores.ssimulacra2, 100.0)
         self.assertEqual(scores.butteraugli, 0.0)
@@ -102,17 +102,15 @@ class MetricContractTest(unittest.TestCase):
         original = _gradient(64, 64)
         mild = np.clip(original.astype(np.int16) + 12, 0, 255).astype(np.uint8)
         severe = np.clip(original.astype(np.int16) + 60, 0, 255).astype(np.uint8)
-        scorer = pygpumetrics.Scorer(original)
-        mild_scores = scorer.score(mild)
-        severe_scores = scorer.score(severe)
+        mild_scores, severe_scores = pygpumetrics.score(original, [mild, severe])
         self.assertGreater(mild_scores.psnr, severe_scores.psnr)
         self.assertLess(mild_scores.butteraugli, severe_scores.butteraugli)
         self.assertGreater(mild_scores.ssimulacra2, severe_scores.ssimulacra2)
 
-    def test_scorer_rejects_images_of_other_dimensions(self) -> None:
-        scorer = pygpumetrics.Scorer(_gradient(64, 64))
+    def test_score_rejects_images_of_other_dimensions(self) -> None:
+        reference = _gradient(64, 64)
         with self.assertRaises(ValueError):
-            scorer.score(_gradient(64, 32))
+            pygpumetrics.score(reference, [reference, _gradient(64, 32)])
 
     def test_jxl_encode_decode_round_trips_through_libjxl(self) -> None:
         img = _gradient(64, 64)
@@ -122,7 +120,7 @@ class MetricContractTest(unittest.TestCase):
         decoded = pylibjxl.decode(encoded)
         self.assertEqual(decoded.shape, img.shape)
         self.assertEqual(decoded.dtype, np.uint8)
-        self.assertGreater(pygpumetrics.Scorer(img).score(decoded).psnr, 30.0)
+        self.assertGreater(pygpumetrics.score(img, [decoded])[0].psnr, 30.0)
 
 
 def _row_dict(
