@@ -33,6 +33,7 @@ requests==2.34.2
 requests-toolbelt==1.0.0
 rfc3986==2.0.0
 rich==15.0.0
+scipy==1.18.1
 secretstorage==3.5.0
 six==1.17.0
 twine==7.0.0

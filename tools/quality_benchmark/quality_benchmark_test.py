@@ -95,15 +95,19 @@ class MetricContractTest(unittest.TestCase):
         img = _gradient(64, 64)
         [scores] = pygpumetrics.score(img, [img])
         self.assertEqual(scores.psnr, 99.0)
+        self.assertEqual(scores.psnr_y, 99.0)
+        self.assertIsNone(scores.ms_ssim)
         self.assertEqual(scores.ssimulacra2, 100.0)
         self.assertEqual(scores.butteraugli, 0.0)
 
     def test_scores_worsen_monotonically_with_distortion(self) -> None:
-        original = _gradient(64, 64)
+        original = _gradient(192, 192)
         mild = np.clip(original.astype(np.int16) + 12, 0, 255).astype(np.uint8)
         severe = np.clip(original.astype(np.int16) + 60, 0, 255).astype(np.uint8)
         mild_scores, severe_scores = pygpumetrics.score(original, [mild, severe])
         self.assertGreater(mild_scores.psnr, severe_scores.psnr)
+        self.assertGreater(mild_scores.psnr_y, severe_scores.psnr_y)
+        self.assertGreater(mild_scores.ms_ssim, severe_scores.ms_ssim)
         self.assertLess(mild_scores.butteraugli, severe_scores.butteraugli)
         self.assertGreater(mild_scores.ssimulacra2, severe_scores.ssimulacra2)
 
@@ -134,6 +138,8 @@ def _row_dict(
         "bpp": 1.0,
         "ratio": 8.0,
         "psnr": 40.0,
+        "psnr_y": 41.0,
+        "ms_ssim": 0.99,
         "butteraugli": 1.0,
         "ssimulacra2": 90.0,
     }
@@ -171,6 +177,8 @@ class LoadCachedRowsTest(unittest.TestCase):
                 bpp=1.0,
                 ratio=8.0,
                 psnr=40.0,
+                psnr_y=41.0,
+                ms_ssim=0.99,
                 butteraugli=1.0,
                 ssimulacra2=90.0,
             ),
@@ -193,14 +201,14 @@ class LoadCachedRowsTest(unittest.TestCase):
             },
         )
 
-    def test_rejects_rows_without_resolution_field(self):
+    def test_rejects_rows_with_missing_fields(self):
         rows = [
             _row_dict("a.png", "libjxl", "d=0.5", resolution=None),
             _row_dict("a.png", "nvjpeg", "q=70"),
         ]
         with self.assertRaises(ValueError) as ctx:
             qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, self.cfg)
-        self.assertIn("no resolution field", str(ctx.exception))
+        self.assertIn("no resolution", str(ctx.exception))
         self.assertIn("a.png libjxl d=0.5", str(ctx.exception))
 
     def test_rejects_cache_missing_requested_entries(self):

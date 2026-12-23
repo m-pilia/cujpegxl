@@ -4,6 +4,7 @@
 // Python.h must precede the standard headers.
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 
 #include <cstdint>
@@ -48,6 +49,8 @@ NB_MODULE(pygpumetrics, m) {
     m.doc() = "GPU image-quality metrics for the quality benchmark";
     nb::class_<cujpegxl::tools::Scores>(m, "Scores")
         .def_ro("psnr", &cujpegxl::tools::Scores::psnr)
+        .def_ro("psnr_y", &cujpegxl::tools::Scores::psnr_y)
+        .def_ro("ms_ssim", &cujpegxl::tools::Scores::ms_ssim)
         .def_ro("ssimulacra2", &cujpegxl::tools::Scores::ssimulacra2)
         .def_ro("butteraugli", &cujpegxl::tools::Scores::butteraugli);
     m.def("score", &score, "reference"_a, "distorted"_a, "device"_a = 0);

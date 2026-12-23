@@ -193,6 +193,13 @@ http_file(
     url = "https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64",
 )
 
+http_file(
+    name = "tensorflow_models_msssim",
+    dev_dependency = True,
+    sha256 = "79b1e55055fda0407813359aa6fcb02feb6cbac3612111740a649834210a8375",
+    url = "https://raw.githubusercontent.com/tensorflow/models/v2.3.0/research/compression/image_encoder/msssim.py",
+)
+
 # Licenses of the libraries linked into the Python extension, at the versions
 # nanobind_bazel builds.
 http_file(

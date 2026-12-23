@@ -41,6 +41,16 @@ __device__ inline std::size_t thread_index() {
     return static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 }
 
+// Integer BT.709 luma of an interleaved 8-bit RGB pixel, times LUMA_SCALE.
+constexpr std::int32_t LUMA_SCALE{10000};
+__device__ inline std::int32_t scaled_luma(const std::uint8_t* rgb) {
+    return 2126 * rgb[0] + 7152 * rgb[1] + 722 * rgb[2];
+}
+
+// Averages 2x2 pixels of each plane, repeating the last row and column of odd
+// sizes, into planes of halved(size).
+void downsample(const float* in, ImageSize size, std::size_t planes, float* out);
+
 // Maps interleaved 8-bit RGB samples in device memory through a 256-entry
 // device table into three planes.
 void lookup_planar(const std::uint8_t* rgb, const float* table, std::size_t pixels, float* planes);

@@ -15,6 +15,7 @@
 
 #include "cuda_common.cuh"
 #include "gpu_butteraugli.h"
+#include "gpu_ms_ssim.h"
 #include "ssimulacra2_tables.h"
 
 namespace cujpegxl::tools {
@@ -156,28 +157,6 @@ constexpr std::array<double, 108> WEIGHTS{0.0,
                                           0.0005130064588990679,
                                           0.0,
                                           0.00010854057858411537};
-
-__global__ void downsample(const float* __restrict__ in, std::uint32_t in_width,
-                           std::uint32_t in_height, float* __restrict__ out,
-                           std::uint32_t out_width, std::uint32_t out_height) {
-    const std::size_t out_pixels{static_cast<std::size_t>(out_width) * out_height};
-    const std::size_t i{thread_index()};
-    if (i >= 3 * out_pixels) {
-        return;
-    }
-    const float* plane{in + i / out_pixels * in_width * in_height};
-    const std::uint32_t oy{static_cast<std::uint32_t>(i % out_pixels / out_width)};
-    const std::uint32_t ox{static_cast<std::uint32_t>(i % out_pixels % out_width)};
-    float sum{0.0f};
-    for (std::uint32_t iy{0}; iy < 2; ++iy) {
-        for (std::uint32_t ix{0}; ix < 2; ++ix) {
-            const std::uint32_t x{std::min(ox * 2 + ix, in_width - 1)};
-            const std::uint32_t y{std::min(oy * 2 + iy, in_height - 1)};
-            sum += plane[static_cast<std::size_t>(y) * in_width + x];
-        }
-    }
-    out[i] = sum * 0.25f;
-}
 
 // libjxl's CubeRootAndAdd for x >= 0.
 __device__ float cube_root_and_add(float x, float add) {
@@ -429,29 +408,42 @@ __global__ void __launch_bounds__(THREADS)
     }
 }
 
+struct SquaredErrors {
+    unsigned long long rgb;
+    // Of scaled_luma.
+    unsigned long long luma;
+};
+
+// One partial per block, which keeps the luma sums from overflowing.
 __global__ void __launch_bounds__(THREADS)
-    squared_error(const std::uint8_t* __restrict__ a, const std::uint8_t* __restrict__ b,
-                  std::size_t count, unsigned long long* __restrict__ total) {
-    unsigned long long sum{0};
-    for (std::size_t i{thread_index()}; i < count;
+    squared_errors(const std::uint8_t* __restrict__ a, const std::uint8_t* __restrict__ b,
+                   std::size_t pixels, SquaredErrors* __restrict__ partials) {
+    unsigned long long rgb{0};
+    unsigned long long luma{0};
+    for (std::size_t i{thread_index()}; i < pixels;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-        const std::int32_t difference{a[i] - b[i]};
-        sum += static_cast<unsigned long long>(difference * difference);
+        const std::uint8_t* const pixel_a{a + 3 * i};
+        const std::uint8_t* const pixel_b{b + 3 * i};
+        for (std::size_t c{0}; c < 3; ++c) {
+            const std::int32_t difference{pixel_a[c] - pixel_b[c]};
+            rgb += static_cast<unsigned long long>(difference * difference);
+        }
+        const std::int64_t difference{scaled_luma(pixel_a) - scaled_luma(pixel_b)};
+        luma += static_cast<unsigned long long>(difference * difference);
     }
     for (std::int32_t offset{WARP / 2}; offset > 0; offset /= 2) {
-        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        rgb += __shfl_down_sync(0xffffffffu, rgb, offset);
+        luma += __shfl_down_sync(0xffffffffu, luma, offset);
     }
     if (threadIdx.x % WARP == 0) {
-        atomicAdd(total, sum);
+        atomicAdd(&partials[blockIdx.x].rgb, rgb);
+        atomicAdd(&partials[blockIdx.x].luma, luma);
     }
 }
 
-double psnr(unsigned long long squared_error, std::size_t samples) {
-    if (squared_error == 0) {
-        return PSNR_OF_IDENTICAL;
-    }
-    const double mse{static_cast<double>(squared_error) / static_cast<double>(samples)};
-    return 10.0 * std::log10(255.0 * 255.0 / mse);
+double psnr(double mean_squared_error) {
+    return mean_squared_error == 0.0 ? PSNR_OF_IDENTICAL
+                                     : 10.0 * std::log10(255.0 * 255.0 / mean_squared_error);
 }
 
 // libjxl's per-scale averages and Msssim::Score. With fewer than NUM_SCALES
@@ -544,7 +536,7 @@ Ssimulacra2::Ssimulacra2(const std::uint8_t* reference, ImageSize size)
     while (scales_.size() < NUM_SCALES && size.width >= MIN_SCALE_SIZE &&
            size.height >= MIN_SCALE_SIZE) {
         if (!scales_.empty()) {
-            size = {(size.width + 1) / 2, (size.height + 1) / 2};
+            size = halved(size);
         }
         scales_.push_back(size);
     }
@@ -611,10 +603,7 @@ void Ssimulacra2::load_linear(const std::uint8_t* rgb) {
 void Ssimulacra2::positive_xyb(std::size_t scale, float* xyb) {
     const ImageSize size{scales_[scale]};
     if (scale + 1 < scales_.size()) {
-        const ImageSize next{scales_[scale + 1]};
-        downsample<<<blocks(3 * next.pixels()), THREADS>>>(
-            linear(scale), size.width, size.height, linear(scale + 1), next.width, next.height);
-        check(cudaGetLastError(), "downsample");
+        downsample(linear(scale), size, 3, linear(scale + 1));
     }
     linear_to_positive_xyb<<<blocks(size.pixels()), THREADS>>>(linear(scale), size.pixels(),
                                                                -std::cbrt(OPSIN_BIAS), xyb);
@@ -637,15 +626,30 @@ void upload(const std::uint8_t* rgb, ImageSize size, std::uint8_t* device) {
     check(cudaMemcpy(device, rgb, 3 * size.pixels(), cudaMemcpyHostToDevice), "cudaMemcpy");
 }
 
-double psnr(const std::uint8_t* reference, const std::uint8_t* distorted, ImageSize size,
-            unsigned long long* device_total) {
-    const std::size_t samples{3 * size.pixels()};
-    check(cudaMemset(device_total, 0, sizeof(*device_total)), "cudaMemset");
-    squared_error<<<PSNR_BLOCKS, THREADS>>>(reference, distorted, samples, device_total);
-    check(cudaGetLastError(), "squared_error");
-    unsigned long long total{0};
-    check(cudaMemcpy(&total, device_total, sizeof(total), cudaMemcpyDeviceToHost), "cudaMemcpy");
-    return psnr(total, samples);
+struct Psnrs {
+    double rgb;
+    double luma;
+};
+
+// `device_partials` holds PSNR_BLOCKS elements.
+Psnrs psnrs(const std::uint8_t* reference, const std::uint8_t* distorted, ImageSize size,
+            SquaredErrors* device_partials) {
+    std::vector<SquaredErrors> partials(PSNR_BLOCKS);
+    const std::size_t bytes{partials.size() * sizeof(SquaredErrors)};
+    check(cudaMemset(device_partials, 0, bytes), "cudaMemset");
+    squared_errors<<<PSNR_BLOCKS, THREADS>>>(reference, distorted, size.pixels(), device_partials);
+    check(cudaGetLastError(), "squared_errors");
+    check(cudaMemcpy(partials.data(), device_partials, bytes, cudaMemcpyDeviceToHost),
+          "cudaMemcpy");
+    unsigned long long rgb{0};
+    double luma{0.0};
+    for (const SquaredErrors& partial : partials) {
+        rgb += partial.rgb;
+        luma += static_cast<double>(partial.luma);
+    }
+    const double pixels{static_cast<double>(size.pixels())};
+    return {.rgb = psnr(static_cast<double>(rgb) / (3.0 * pixels)),
+            .luma = psnr(luma / (static_cast<double>(LUMA_SCALE) * LUMA_SCALE * pixels))};
 }
 
 }  // namespace
@@ -667,11 +671,15 @@ std::vector<Scores> score_images(const std::uint8_t* reference,
         }
     }
     const DevicePtr<std::uint8_t> reference_rgb{uploaded(reference, 3 * size.pixels())};
-    const DevicePtr<unsigned long long> squared_error{allocate<unsigned long long>(1)};
+    const DevicePtr<SquaredErrors> squared_errors{allocate<SquaredErrors>(PSNR_BLOCKS)};
+    GpuMsSsim ms_ssim{reference_rgb.get(), size};
     Ssimulacra2 ssimulacra2{reference_rgb.get(), size};
     for (std::size_t i{0}; i < distorted.size(); ++i) {
         upload(distorted[i], size, rgb.get());
-        scores[i].psnr = psnr(reference_rgb.get(), rgb.get(), size, squared_error.get());
+        const Psnrs psnr{psnrs(reference_rgb.get(), rgb.get(), size, squared_errors.get())};
+        scores[i].psnr = psnr.rgb;
+        scores[i].psnr_y = psnr.luma;
+        scores[i].ms_ssim = ms_ssim.score(rgb.get());
         scores[i].ssimulacra2 = ssimulacra2.score(rgb.get());
     }
     return scores;

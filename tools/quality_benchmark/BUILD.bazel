@@ -47,10 +47,12 @@ cuda_library(
         "cuda_common.cu",
         "cuda_common.cuh",
         "gpu_butteraugli.cu",
+        "gpu_ms_ssim.cu",
         "gpu_scorer.cu",
     ],
     hdrs = [
         "gpu_butteraugli.h",
+        "gpu_ms_ssim.h",
         "gpu_scorer.h",
         "gpu_types.h",
     ],
@@ -96,6 +98,27 @@ nanobind_extension(
     tags = ["gpu"],
     visibility = ["//visibility:public"],
     deps = [":gpu_scorer"],
+)
+
+py_test(
+    name = "ms_ssim_test",
+    srcs = ["ms_ssim_test.py"],
+    data = ["//data:frames"],
+    imports = [
+        ".",
+        "../corpus",
+    ],
+    tags = [
+        "gpu",
+        "no-sanitizers",
+    ],
+    deps = [
+        ":pygpumetrics",
+        ":pylibjxl",
+        "//third_party/tensorflow_models:tensorflow_msssim",
+        "//tools/corpus:corpus_prep_lib",
+        requirement("numpy"),
+    ],
 )
 
 nanobind_extension(

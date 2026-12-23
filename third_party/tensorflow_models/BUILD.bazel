@@ -1,0 +1,27 @@
+# Copyright (c) 2026 Martino Pilia
+# SPDX-License-Identifier: BSD-3-Clause
+
+load("@cujpegxl_pip//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
+
+# Only the command line, which is not used, needs TensorFlow. The SciPy
+# namespace imported by the original is deprecated.
+genrule(
+    name = "tensorflow_msssim_without_tensorflow",
+    srcs = ["@tensorflow_models_msssim//file"],
+    outs = ["tensorflow_msssim.py"],
+    cmd = "sed -e '/^import tensorflow/d' -e '/^tf\\.flags/d' -e '/^FLAGS = /d'" +
+          " -e 's/^from scipy.ndimage.filters import/from scipy.ndimage import/' $< > $@",
+)
+
+py_library(
+    name = "tensorflow_msssim",
+    testonly = True,
+    srcs = ["tensorflow_msssim.py"],
+    imports = ["."],
+    visibility = ["//visibility:public"],
+    deps = [
+        requirement("numpy"),
+        requirement("scipy"),
+    ],
+)

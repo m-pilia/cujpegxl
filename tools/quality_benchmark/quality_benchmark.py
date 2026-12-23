@@ -5,15 +5,15 @@
 
 Encodes the images with all three codecs across a quality/distance ladder,
 decodes each output back to RGB, and scores perceptual quality (butteraugli,
-ssimulacra2) and PSNR against a shared reference. The images are PNGs (4K
-masters downscaled to a --resolution rung, 2160p by default, or native: used at
-their own size) or frames of raw I420 sequences (--yuv, native by default or
-downscaled to 1080p) with their colour description. The reference is the RGB reconstructed from the 4:2:0
-signal the GPU encoders see, so the comparison isolates codec distortion from
-the shared chroma subsampling and gives libjxl no full-chroma advantage.
-Chroma is upsampled with the same bilinear kernel the encoder reads it with, so
-a lossless codec scores ~0 rather than paying a chroma-upsampling mismatch
-floor.
+ssimulacra2, MS-SSIM of the luma) and PSNR (of RGB and of the luma) against a
+shared reference. The images are PNGs (4K masters downscaled to a --resolution
+rung, 2160p by default, or native: used at their own size) or frames of raw I420
+sequences (--yuv, native by default or downscaled to 1080p) with their colour
+description. The reference is the RGB reconstructed from the 4:2:0 signal the GPU
+encoders see, so the comparison isolates codec distortion from the shared chroma
+subsampling and gives libjxl no full-chroma advantage. Chroma is upsampled with
+the same bilinear kernel the encoder reads it with, so a lossless codec scores
+~0 rather than paying a chroma-upsampling mismatch floor.
 
 cujpegxl and libjxl share the butteraugli-distance axis (so they are directly
 comparable at a given distance); nvJPEG's quality axis is reported as its own
@@ -24,8 +24,8 @@ With --jxl-dir the cujpegxl files are read from a directory of files encoded
 elsewhere (e.g. on another device), named as in tools/corpus/jxl_dir, instead of
 being encoded here.
 
-Encoding and the GPU metrics (butteraugli, ssimulacra2, PSNR) run in the main
-process; loading the frames and decoding run in --jobs worker processes.
+Encoding and the GPU metrics run in the main process; loading the frames and
+decoding run in --jobs worker processes.
 
 The rows go to a run document (tools/metadata/run_metadata.h). With
 --cached-input, its metadata also holds the cached document's metadata, the
@@ -37,13 +37,14 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import dataclasses
 import io
 import itertools
 import json
 import multiprocessing
 import os
 import pathlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
@@ -72,6 +73,9 @@ class Row:
     bpp: float
     ratio: float
     psnr: float
+    psnr_y: float
+    # None for images too small for MS-SSIM.
+    ms_ssim: float | None
     butteraugli: float
     ssimulacra2: float
 
@@ -85,6 +89,8 @@ class Row:
             "bpp": self.bpp,
             "ratio": self.ratio,
             "psnr": self.psnr,
+            "psnr_y": self.psnr_y,
+            "ms_ssim": self.ms_ssim,
             "butteraugli": self.butteraugli,
             "ssimulacra2": self.ssimulacra2,
         }
@@ -234,6 +240,8 @@ def score_image(job: ImageJob, decoded: list[np.ndarray], device: int) -> list[R
             bpp=bits_per_pixel(len(e.data), job.width, job.height),
             ratio=compression_ratio(len(e.data), job.width, job.height),
             psnr=scores.psnr,
+            psnr_y=scores.psnr_y,
+            ms_ssim=scores.ms_ssim,
             butteraugli=scores.butteraugli,
             ssimulacra2=scores.ssimulacra2,
         ))
@@ -296,11 +304,11 @@ def load_cached_rows(
     for raw in rows:
         if raw["codec"] == "cujpegxl":
             continue
-        if "resolution" not in raw:
+        absent = [f.name for f in dataclasses.fields(Row) if f.name not in raw]
+        if absent:
             raise ValueError(
                 f"{path}: row {raw['image']} {raw['codec']} {raw['param']} has no "
-                "resolution field; the cache predates per-resolution rows and "
-                "must be regenerated without --cached-input."
+                f"{', '.join(absent)}; the cache must be regenerated without --cached-input."
             )
         row = Row(**raw)
         cache[(row.resolution, row.image, row.codec, row.param)] = row
@@ -324,13 +332,15 @@ def load_cached_rows(
 def _format_table(rows: list[Row]) -> str:
     header = (
         f"{'image':<22} {'codec':<9} {'param':<8} {'bytes':>10} "
-        f"{'bpp':>6} {'ratio':>6} {'psnr':>6} {'butter':>7} {'ssim2':>7}"
+        f"{'bpp':>6} {'ratio':>6} {'psnr':>6} {'psnr_y':>6} {'ms_ssim':>8} "
+        f"{'butter':>7} {'ssim2':>7}"
     )
     lines = [header, "-" * len(header)]
     for r in rows:
+        ms_ssim = "-" if r.ms_ssim is None else f"{r.ms_ssim:.6f}"
         lines.append(
             f"{r.image[:22]:<22} {r.codec:<9} {r.param:<8} {r.coded_bytes:>10} "
-            f"{r.bpp:>6.2f} {r.ratio:>6.1f} {r.psnr:>6.2f} "
+            f"{r.bpp:>6.2f} {r.ratio:>6.1f} {r.psnr:>6.2f} {r.psnr_y:>6.2f} {ms_ssim:>8} "
             f"{r.butteraugli:>7.3f} {r.ssimulacra2:>7.2f}"
         )
     return "\n".join(lines)

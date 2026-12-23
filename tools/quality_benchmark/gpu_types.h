@@ -24,6 +24,10 @@ struct ImageSize {
     constexpr std::size_t pixels() const { return static_cast<std::size_t>(width) * height; }
 };
 
+constexpr ImageSize halved(ImageSize size) {
+    return {(size.width + 1) / 2, (size.height + 1) / 2};
+}
+
 }  // namespace cujpegxl::tools
 
 #endif  // CUJPEGXL_TOOLS_QUALITY_BENCHMARK_GPU_TYPES_H_
