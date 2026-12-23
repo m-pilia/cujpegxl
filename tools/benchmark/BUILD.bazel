@@ -85,6 +85,18 @@ cc_library(
 )
 
 cc_library(
+    name = "nvenc_encoder",
+    srcs = ["nvenc_encoder.cc"],
+    hdrs = ["nvenc_encoder.h"],
+    deps = [
+        ":bitstream",
+        ":check_cuda",
+        "@cuda//:cuda_runtime_static",
+        "@nv_codec_headers",
+    ],
+)
+
+cc_library(
     name = "nvjpeg2000_encoder",
     srcs = ["nvjpeg2000_encoder.cc"],
     hdrs = ["nvjpeg2000_encoder.h"],
@@ -124,6 +136,7 @@ cc_binary(
         ":bench_run",
         ":check_cuda",
         ":device_planar_yuv",
+        ":nvenc_encoder",
         ":nvjpeg2000_encoder",
         ":nvjpeg_encoder",
         "//src:device_support",

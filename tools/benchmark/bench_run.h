@@ -46,6 +46,27 @@ std::vector<std::uint8_t> read_input(const std::string& path, std::size_t expect
 // input files.
 Measurement measure_sequential(const BenchOptions& options, const Encode& encode);
 
+// Consecutive input files that are encoded as one video stream each.
+struct SequenceLayout {
+    std::size_t frames;
+    // Untimed encodes of the first frames of a sequence, as a stream of their own,
+    // before its timed encodes.
+    std::size_t warmup;
+};
+
+// Makes the `frames` input files that start at index `first` available to the
+// encodes that follow, in place of those loaded before.
+using LoadSequence = std::function<void(std::size_t first)>;
+// Makes the next encode the first of a new stream.
+using StartStream = std::function<void()>;
+
+// Encodes streams of the first sequence for the warmup length of `options`, then
+// times one stream of every sequence. Neither loading nor starting a stream is
+// timed.
+Measurement measure_sequences(const BenchOptions& options, const SequenceLayout& layout,
+                              const LoadSequence& load, const StartStream& start_stream,
+                              const Encode& encode);
+
 // Prints the statistics of `measurement` and returns its run document row,
 // `settings` included. The time per encode is the interval between completions
 // where the samples have one, the latency otherwise. The row's "encodes" name
@@ -53,12 +74,15 @@ Measurement measure_sequential(const BenchOptions& options, const Encode& encode
 nlohmann::json timing_row(const BenchOptions& options, const nlohmann::json& settings,
                           const Measurement& measurement);
 
-// Encodes each input file once into the --save-dir directory. Returns a run
-// document row per file, `settings` included, whose "file" is relative to that
-// directory. The files are named after their input, codec and settings, so that
-// several runs can share a directory; throws std::runtime_error if two inputs
-// have the same name.
+// Encodes each input file once into the --save-dir directory, every
+// `frames_per_file` consecutive ones into one bitstream, for which `encode` gets
+// the index of the first. Returns a run document row per bitstream, `settings`
+// included, whose "file" is relative to that directory and whose "input" is that
+// index; "frames" is given if there are several. The files are named after their
+// first input, codec and settings, so that several runs can share a directory;
+// throws std::runtime_error if two would have the same name.
 nlohmann::json save_encodes(const BenchOptions& options, const nlohmann::json& settings,
-                            const std::string& extension, const Encode& encode);
+                            const std::string& extension, const Encode& encode,
+                            std::size_t frames_per_file = 1);
 
 }  // namespace cujpegxl::tools

@@ -28,13 +28,14 @@ class EncodedFilesTest(unittest.TestCase):
         self.assertEqual(metadata["dataset"]["name"], "frames")
         self.assertEqual(self.name, "seq_f7_native_libjxl_distance=1.0_effort=3.jxl")
         self.assertEqual(file.path, self.dir / self.name)
-        self.assertEqual((file.codec, file.settings, file.platform, file.frame_name),
+        self.assertEqual((file.codec, file.settings, file.platform, list(file.frames)),
                          ("libjxl", {"distance": 1.0, "effort": 3}, "machine",
-                          "seq_f7_native.nv12"))
+                          ["seq_f7_native.nv12"]))
         self.assertEqual(file.read(), b"coded")
-        file.check_input(bytes(6))
+        self.assertEqual(file.coded_bytes, 5)
+        file.check_input("seq_f7_native.nv12", bytes(6))
         with self.assertRaises(ValueError):
-            file.check_input(bytes(5))
+            file.check_input("seq_f7_native.nv12", bytes(5))
 
     def test_rejects_altered_files(self):
         (self.dir / self.name).write_bytes(b"other")

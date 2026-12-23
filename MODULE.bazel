@@ -161,6 +161,16 @@ NVJPEG2000_VERSION = "0.12.0.58"
     ]
 ]
 
+NV_CODEC_HEADERS_VERSION = "13.0.19.1"
+
+http_archive(
+    name = "nv_codec_headers",
+    build_file = "//third_party/nv_codec_headers:nv_codec_headers.BUILD.bazel",
+    sha256 = "c293161bd92dac53f2f8fab08abcd4f96773c3644a57b23c2260b4be2311ab2f",
+    strip_prefix = "nv-codec-headers-n" + NV_CODEC_HEADERS_VERSION,
+    urls = ["https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n%s.tar.gz" % NV_CODEC_HEADERS_VERSION],
+)
+
 PYTHON_VERSION = "3.12"
 
 python = use_extension(

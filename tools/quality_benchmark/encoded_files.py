@@ -5,7 +5,8 @@
 
 The format is that of save_encodes (tools/benchmark/bench_run.h): one row per
 file with its codec, settings, size and SHA-256, and the index of its input in
-the files of the document's dataset. The inputs are raw frames named and written
+the files of the document's dataset, or of the first of several consecutive
+ones, whose number is the row's "frames". The inputs are raw frames named and written
 by tools/corpus/corpus_prep.
 """
 
@@ -21,6 +22,8 @@ import run_document
 
 DOCUMENT_NAME = "encoded.json"
 
+SETTINGS = ("distance", "quality", "qp", "effort", "preset", "mode", "spatial_aq")
+
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -31,11 +34,12 @@ class EncodedFile:
     path: pathlib.Path
     codec: str
     settings: dict
+    coded_bytes: int
     sha256: str
     # Host name of the machine that encoded the file.
     platform: str
-    frame_name: str
-    frame_sha256: str
+    # The SHA-256 of the frames that the file holds, in their order, by file name.
+    frames: dict[str, str]
 
     def read(self) -> bytes:
         data = self.path.read_bytes()
@@ -43,9 +47,9 @@ class EncodedFile:
             raise ValueError(f"{self.path} differs from the file its run document lists")
         return data
 
-    def check_input(self, frame: bytes) -> None:
-        if _sha256(frame) != self.frame_sha256:
-            raise ValueError(f"{self.path} was encoded from another {self.frame_name}")
+    def check_input(self, frame_name: str, frame: bytes) -> None:
+        if _sha256(frame) != self.frames[frame_name]:
+            raise ValueError(f"{self.path} was encoded from another {frame_name}")
 
 
 def read_document(path: pathlib.Path) -> tuple[dict, list[EncodedFile]]:
@@ -57,15 +61,15 @@ def read_document(path: pathlib.Path) -> tuple[dict, list[EncodedFile]]:
     for row in document["rows"]:
         if "file" not in row:
             raise ValueError(f"{path} lists no saved files")
-        frame = inputs[row["input"]]
+        frames = inputs[row["input"]:row["input"] + row.get("frames", 1)]
         files.append(EncodedFile(
             path=path.parent / row["file"],
             codec=row["codec"],
-            settings={key: row[key] for key in ("distance", "quality", "effort") if key in row},
+            settings={key: row[key] for key in SETTINGS if key in row},
+            coded_bytes=row["bytes"],
             sha256=row["sha256"],
             platform=metadata["host"],
-            frame_name=pathlib.PurePath(frame["path"]).name,
-            frame_sha256=frame["sha256"],
+            frames={pathlib.PurePath(frame["path"]).name: frame["sha256"] for frame in frames},
         ))
     missing = [str(file.path) for file in files if not file.path.is_file()]
     if missing:

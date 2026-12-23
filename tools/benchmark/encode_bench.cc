@@ -1,12 +1,12 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Benchmark the GPU encode time of raw images with cujpegxl, nvJPEG or nvJPEG2000
-// (HTJ2K), or save their bitstreams.
+// Benchmark the GPU encode time of raw images with cujpegxl, nvJPEG, nvJPEG2000
+// (HTJ2K) or NVENC (HEVC, AV1), or save their bitstreams.
 //
 // The input files are loaded from disk and uploaded to the device once, then
 // each timed iteration drives only the on-device encode path (cujpegxl: XYB ->
-// DCT -> quantize -> entropy -> ISOBMFF assembly; nvJPEG and nvJPEG2000: encode
+// DCT -> quantize -> entropy -> ISOBMFF assembly; the other codecs: encode
 // call + bitstream retrieve). All files passed to a single invocation must share the
 // same --dims. Iterations alternate across the input files so that any per-image
 // caching effects average out across the run.
@@ -19,6 +19,11 @@
 // The process CPU time per frame, of all threads, is reported over the same
 // window as the time per frame: from the completion of the last warmup frame to
 // the completion of the last frame.
+//
+// NVENC encodes every frame as a key frame, like the still-image codecs, or, with
+// --mode=inter, sequences of consecutive input files as video streams. The files of
+// a sequence are uploaded together before its encodes, and each sequence is timed
+// once.
 //
 // Each run also writes its run document (tools/metadata/run_metadata.h) with one
 // row of the statistics printed in the report and the time and size of every
@@ -57,6 +62,7 @@
 #include "tools/benchmark/bench_run.h"
 #include "tools/benchmark/check_cuda.h"
 #include "tools/benchmark/device_planar_yuv.h"
+#include "tools/benchmark/nvenc_encoder.h"
 #include "tools/benchmark/nvjpeg2000_encoder.h"
 #include "tools/benchmark/nvjpeg_encoder.h"
 #include "tools/metadata/run_metadata.h"
@@ -66,14 +72,16 @@ namespace {
 using cujpegxl::tools::Bitstream;
 using cujpegxl::tools::check_cuda;
 using cujpegxl::tools::HuffmanTables;
+using cujpegxl::tools::NvencCodec;
+using cujpegxl::tools::NvencEncoder;
+using cujpegxl::tools::NvencMode;
 
 constexpr const char* USAGE =
-    "encode_bench: measure the GPU encode time of raw images with cujpegxl, nvJPEG\n"
-    "or nvJPEG2000 (HTJ2K), or save their bitstreams.\n"
+    "encode_bench: measure the GPU encode time of raw images with cujpegxl, nvJPEG,\n"
+    "nvJPEG2000 (HTJ2K) or NVENC (HEVC, AV1), or save their bitstreams.\n"
     "\n"
     "Usage:\n"
-    "  encode_bench --codec=<cujpegxl|nvjpeg|nvjpeg2000> --dims=WxH [options] <file1>\n"
-    "               [...]\n"
+    "  encode_bench --codec=CODEC --dims=WxH [options] <file1> [...]\n"
     "\n"
     "Input files are raw NV12 (4:2:0) frames of W*H luma bytes and\n"
     "ceil(H/2) rows of ceil(W/2) chroma pairs, or raw RGB frames of W*H 3-byte\n"
@@ -81,7 +89,7 @@ constexpr const char* USAGE =
     "performed once at startup and excluded from the timed window.\n"
     "\n"
     "Options:\n"
-    "  --codec=<cujpegxl|nvjpeg|nvjpeg2000>\n"
+    "  --codec=<cujpegxl|nvjpeg|nvjpeg2000|nvenc-hevc|nvenc-av1>\n"
     "                              Encoder to benchmark (required).\n"
     "  --distance=F                cujpegxl Butteraugli distance (default 1.0).\n"
     "  --pipeline-depth=N          cujpegxl frames in flight (default 4).\n"
@@ -96,6 +104,20 @@ constexpr const char* USAGE =
     "  --huffman=<default|optimized>\n"
     "                              nvJPEG Huffman tables: the standard's example\n"
     "                              tables (default), or optimized for each image.\n"
+    "  --qp=N                      NVENC constant QP, 0..51 for HEVC and 1..255 for\n"
+    "                              AV1 (required for NVENC).\n"
+    "  --preset=N                  NVENC preset, 1 (fastest) to 7 (default 4).\n"
+    "  --mode=<intra|inter>        NVENC frame types: key frames only (default), or\n"
+    "                              one key frame and then P-frames per sequence.\n"
+    "  --spatial-aq                NVENC spatial adaptive quantization.\n"
+    "  --sequence-frames=N         With --mode=inter: every N consecutive files are\n"
+    "                              one sequence (default: all files). Every sequence\n"
+    "                              is timed once, whole: --iterations and\n"
+    "                              --min-seconds do not apply. Starting a stream is\n"
+    "                              not timed.\n"
+    "  --sequence-warmup=N         With --mode=inter: untimed encodes of the first N\n"
+    "                              frames of each sequence before it is timed\n"
+    "                              (default 0).\n"
     "  --profile                   cujpegxl only: defaults iterations to 1, wraps\n"
     "                              each encode in an NVTX range for nsys/ncu capture,\n"
     "                              and prints the capture commands.\n";
@@ -105,12 +127,22 @@ struct Options {
     std::optional<std::int64_t> pipeline_depth;
     std::optional<std::int64_t> quality;
     HuffmanTables huffman{HuffmanTables::DEFAULT};
+    std::optional<std::int64_t> qp;
+    std::optional<std::int64_t> preset;
+    NvencMode mode{NvencMode::INTRA};
+    bool spatial_aq{false};
+    std::optional<std::int64_t> sequence_frames;
+    std::optional<std::int64_t> sequence_warmup;
     cujpegxl::InputFormat format{cujpegxl::InputFormat::NV12};
     cujpegxl::YcbcrMatrix matrix{cujpegxl::YcbcrMatrix::BT709};
     cujpegxl::YcbcrRange range{cujpegxl::YcbcrRange::FULL};
     cujpegxl::ChromaSiting siting{cujpegxl::ChromaSiting::CENTER};
     bool profile{false};
 };
+
+bool is_nvenc(const std::string& codec) {
+    return codec == "nvenc-hevc" || codec == "nvenc-av1";
+}
 
 template <typename Enum>
 void add_choice(cujpegxl::tools::OptionParser& parser, const std::string& name, Enum& value,
@@ -128,6 +160,41 @@ void add_choice(cujpegxl::tools::OptionParser& parser, const std::string& name, 
                });
 }
 
+void validate_nvenc(const Options& options) {
+    const std::string& codec{options.bench.codec};
+    if (!is_nvenc(codec)) {
+        if (options.qp || options.preset || options.mode != NvencMode::INTRA ||
+            options.spatial_aq) {
+            throw std::invalid_argument(
+                "--qp, --preset, --mode and --spatial-aq are only supported with NVENC");
+        }
+    } else if (!options.qp) {
+        throw std::invalid_argument("--qp is required with --codec=" + codec);
+    }
+    if (options.mode != NvencMode::INTER) {
+        if (options.sequence_frames || options.sequence_warmup) {
+            throw std::invalid_argument(
+                "--sequence-frames and --sequence-warmup are only supported with --mode=inter");
+        }
+        return;
+    }
+    if (options.bench.iterations || options.bench.min_seconds) {
+        throw std::invalid_argument("--mode=inter excludes --iterations and --min-seconds");
+    }
+    if (options.bench.save_dir && options.sequence_warmup) {
+        throw std::invalid_argument("--save-dir excludes --sequence-warmup");
+    }
+    const std::int64_t files{static_cast<std::int64_t>(options.bench.files.size())};
+    const std::int64_t frames{options.sequence_frames.value_or(files)};
+    if (files % frames != 0) {
+        throw std::invalid_argument("the input files are not whole sequences of " +
+                                    std::to_string(frames) + " frames");
+    }
+    if (options.sequence_warmup.value_or(0) > frames) {
+        throw std::invalid_argument("--sequence-warmup exceeds the frames of a sequence");
+    }
+}
+
 void parse_options(const std::vector<std::string>& args, Options& options) {
     cujpegxl::tools::OptionParser parser{};
     options.bench.add_to(parser);
@@ -135,6 +202,13 @@ void parse_options(const std::vector<std::string>& args, Options& options) {
     parser.add_integer("--quality", options.quality, 1, 100);
     add_choice(parser, "--huffman", options.huffman,
                {{"default", HuffmanTables::DEFAULT}, {"optimized", HuffmanTables::OPTIMIZED}});
+    parser.add_integer("--qp", options.qp, 0, 255);
+    parser.add_integer("--preset", options.preset, 1, 7);
+    add_choice(parser, "--mode", options.mode,
+               {{"intra", NvencMode::INTRA}, {"inter", NvencMode::INTER}});
+    parser.add_flag("--spatial-aq", options.spatial_aq);
+    parser.add_integer("--sequence-frames", options.sequence_frames, 1);
+    parser.add_integer("--sequence-warmup", options.sequence_warmup, 0);
     add_choice(parser, "--format", options.format,
                {{"nv12", cujpegxl::InputFormat::NV12}, {"rgb8", cujpegxl::InputFormat::RGB8}});
     add_choice(parser, "--matrix", options.matrix,
@@ -152,9 +226,11 @@ void parse_options(const std::vector<std::string>& args, Options& options) {
 
     options.bench.validate();
     const std::string& codec{options.bench.codec};
-    if (codec != "cujpegxl" && codec != "nvjpeg" && codec != "nvjpeg2000") {
-        throw std::invalid_argument("--codec must be 'cujpegxl', 'nvjpeg' or 'nvjpeg2000'");
+    if (codec != "cujpegxl" && codec != "nvjpeg" && codec != "nvjpeg2000" && !is_nvenc(codec)) {
+        throw std::invalid_argument(
+            "--codec must be 'cujpegxl', 'nvjpeg', 'nvjpeg2000', 'nvenc-hevc' or 'nvenc-av1'");
     }
+    validate_nvenc(options);
     if (options.huffman != HuffmanTables::DEFAULT && codec != "nvjpeg") {
         throw std::invalid_argument("--huffman is only supported with --codec=nvjpeg");
     }
@@ -392,12 +468,88 @@ nlohmann::json run_nvjpeg2000(const Options& options) {
     return run_planar(options, {{"quality", quality}}, ".jhc", encoder);
 }
 
+nlohmann::json run_nvenc(const Options& options) {
+    const cujpegxl::tools::NvencSettings nvenc{
+        .codec = options.bench.codec == "nvenc-hevc" ? NvencCodec::HEVC : NvencCodec::AV1,
+        .mode = options.mode,
+        .preset = static_cast<std::uint32_t>(options.preset.value_or(4)),
+        .qp = static_cast<std::uint32_t>(options.qp.value()),
+        .spatial_aq = options.spatial_aq};
+    const bool inter{nvenc.mode == NvencMode::INTER};
+    const nlohmann::json settings{{"qp", nvenc.qp},
+                                  {"preset", nvenc.preset},
+                                  {"mode", inter ? "inter" : "intra"},
+                                  {"spatial_aq", nvenc.spatial_aq}};
+    const std::string extension{nvenc.codec == NvencCodec::HEVC ? ".hevc" : ".obu"};
+
+    std::size_t first_loaded{0};
+    cujpegxl::tools::NvencFrames loaded;
+    std::unique_ptr<NvencEncoder> encoder;
+    const auto load{[&](std::size_t first, std::size_t count) {
+        encoder.reset();
+        loaded.clear();
+        first_loaded = first;
+        for (std::size_t i{first}; i < first + count; ++i) {
+            loaded.push_back(std::make_unique<cujpegxl::tools::NvencFrame>(
+                cujpegxl::tools::read_input(options.bench.files[i],
+                                            DeviceImage::packed_bytes(options)),
+                options.bench.width, options.bench.height));
+        }
+    }};
+    const auto start_stream{[&] {
+        encoder.reset();
+        encoder = std::make_unique<NvencEncoder>(nvenc, loaded);
+    }};
+    const cujpegxl::tools::Encode encode_frame{
+        [&](std::size_t input) { return encoder->encode(input - first_loaded); }};
+
+    if (!inter) {
+        load(0, options.bench.files.size());
+        start_stream();
+        return options.bench.save_dir
+                   ? cujpegxl::tools::save_encodes(options.bench, settings, extension, encode_frame)
+                   : nlohmann::json::array({cujpegxl::tools::timing_row(
+                         options.bench, settings,
+                         cujpegxl::tools::measure_sequential(options.bench, encode_frame))});
+    }
+
+    const std::size_t frames{static_cast<std::size_t>(
+        options.sequence_frames.value_or(static_cast<std::int64_t>(options.bench.files.size())))};
+    if (options.bench.save_dir) {
+        std::vector<std::uint8_t> stream;
+        const cujpegxl::tools::Encode encode_sequence{[&](std::size_t first) -> Bitstream {
+            load(first, frames);
+            start_stream();
+            stream.clear();
+            for (std::size_t i{first}; i < first + frames; ++i) {
+                const Bitstream frame{encode_frame(i)};
+                stream.insert(stream.end(), frame.data, frame.data + frame.size);
+            }
+            return {stream.data(), stream.size()};
+        }};
+        return cujpegxl::tools::save_encodes(options.bench, settings, extension, encode_sequence,
+                                             frames);
+    }
+    const cujpegxl::tools::SequenceLayout layout{
+        .frames = frames, .warmup = static_cast<std::size_t>(options.sequence_warmup.value_or(0))};
+    nlohmann::json row_settings = settings;
+    row_settings.update({{"sequence_frames", layout.frames}, {"sequence_warmup", layout.warmup}});
+    return nlohmann::json::array({cujpegxl::tools::timing_row(
+        options.bench, row_settings,
+        cujpegxl::tools::measure_sequences(
+            options.bench, layout, [&](std::size_t first) { load(first, frames); }, start_stream,
+            encode_frame))});
+}
+
 nlohmann::json run_codec(const Options& options, nlohmann::json& metadata) {
     if (options.bench.codec == "nvjpeg") {
         return run_nvjpeg(options);
     }
     if (options.bench.codec == "nvjpeg2000") {
         return run_nvjpeg2000(options);
+    }
+    if (is_nvenc(options.bench.codec)) {
+        return run_nvenc(options);
     }
     return run_cujpegxl(options, metadata);
 }
@@ -425,6 +577,7 @@ int run(const std::vector<std::string>& command) {
     metadata["gpu"] = cujpegxl::tools::gpu_metadata(device);
     metadata["libraries"]["nvjpeg"] = cujpegxl::tools::nvjpeg_version();
     metadata["libraries"]["nvjpeg2000"] = cujpegxl::tools::nvjpeg2000_version();
+    metadata["libraries"]["video_codec_sdk"] = cujpegxl::tools::video_codec_sdk_version();
     metadata["dataset"] =
         cujpegxl::tools::dataset_metadata(options.bench.dataset, options.bench.files);
 

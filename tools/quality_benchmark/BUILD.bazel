@@ -144,6 +144,22 @@ nanobind_extension(
 )
 
 nanobind_extension(
+    name = "pynvdec",
+    testonly = True,
+    srcs = [
+        "plane_array.h",
+        "pynvdec.cc",
+    ],
+    tags = ["gpu"],
+    deps = [
+        "//tools/benchmark:bitstream",
+        "//tools/benchmark:check_cuda",
+        "@cuda//:cuda_runtime_static",
+        "@nv_codec_headers",
+    ],
+)
+
+nanobind_extension(
     name = "pynvjpeg",
     testonly = True,
     srcs = ["pynvjpeg.cc"],
@@ -203,6 +219,7 @@ py_library(
         ":pygpumetrics",
         ":pylibjpeg",
         ":pylibjxl",
+        ":pynvdec",
         ":pynvjpeg",
         ":pynvjpeg2000",
         "//python:cujpegxl",
@@ -254,6 +271,7 @@ py_test(
         ":encoded_files_lib",
         ":pygpumetrics",
         ":pylibjxl",
+        ":pynvdec",
         ":pynvjpeg",
         ":pynvjpeg2000",
         ":quality_benchmark_lib",

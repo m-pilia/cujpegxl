@@ -81,6 +81,26 @@ TEST(MeasureSequentialTest, DurationsRunWholePasses) {
     EXPECT_EQ(measurement.samples.size() % 3, 0);
 }
 
+TEST(MeasureSequencesTest, TimesOneStreamOfEverySequenceAfterItsWarmup) {
+    BenchOptions options{options_for({"a", "b", "c", "d"})};
+    options.warmup = 3;
+    FakeEncoder encoder{};
+    std::vector<std::size_t> loaded;
+    std::vector<std::size_t> encodes_before_streams;
+
+    const Measurement measurement{measure_sequences(
+        options, {.frames = 2, .warmup = 1}, [&](std::size_t first) { loaded.push_back(first); },
+        [&] { encodes_before_streams.push_back(encoder.inputs.size()); }, std::ref(encoder))};
+
+    EXPECT_EQ(loaded, (std::vector<std::size_t>{0, 2}));
+    EXPECT_EQ(encoder.inputs, (std::vector<std::size_t>{0, 1, 0, 0, 0, 1, 2, 2, 3}));
+    EXPECT_EQ(encodes_before_streams, (std::vector<std::size_t>{0, 2, 3, 4, 6, 7}));
+    EXPECT_EQ(measurement.warmup, 5);
+    ASSERT_EQ(measurement.samples.size(), 4);
+    EXPECT_EQ(measurement.samples[3].input, 3);
+    EXPECT_EQ(measurement.samples[3].bytes, 4);
+}
+
 TEST(TimingRowTest, TimePerEncodeIsTheIntervalWhereThereIsOne) {
     const BenchOptions options{options_for({"a", "b"})};
     const Measurement measurement{
@@ -126,6 +146,21 @@ TEST(SaveEncodesTest, WritesAndListsOneFilePerInput) {
     EXPECT_EQ(row.at("sha256"), "9dcf97a184f32623d11a73124ceb99a5709b083721e878a16d78f596718ba7b2");
     EXPECT_EQ(row.at("effort"), 7);
     EXPECT_EQ(read_file(directory / "b_codec_distance=1.0_effort=7.jxl"), "\x01\x01");
+}
+
+TEST(SaveEncodesTest, WritesOneFilePerGroupOfFrames) {
+    const std::filesystem::path directory{test_directory()};
+    BenchOptions options{options_for({"a.nv12", "b.nv12", "c.nv12", "d.nv12"})};
+    options.save_dir = directory.string();
+
+    const nlohmann::json rows =
+        save_encodes(options, {{"qp", 30}}, ".hevc", FakeEncoder{}, /*frames_per_file=*/2);
+
+    ASSERT_EQ(rows.size(), 2);
+    EXPECT_EQ(rows.at(1).at("file"), "c_codec_qp=30.hevc");
+    EXPECT_EQ(rows.at(1).at("input"), 2);
+    EXPECT_EQ(rows.at(1).at("frames"), 2);
+    EXPECT_EQ(rows.at(1).at("bytes"), 3);
 }
 
 TEST(SaveEncodesTest, InputsOfTheSameNameThrow) {

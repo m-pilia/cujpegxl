@@ -3,7 +3,7 @@
 
 """Tests for the quality benchmark helpers and its metric contract.
 
-The codec encode paths (cujpegxl, nvJPEG, nvJPEG2000) are not tested for their own
+The codec encode paths (cujpegxl, nvJPEG, nvJPEG2000, NVENC) are not tested for their own
 sake here.
 """
 
@@ -23,6 +23,7 @@ import corpus_prep as cp
 import encoded_files
 import pygpumetrics
 import pylibjxl
+import pynvdec
 import pynvjpeg
 import pynvjpeg2000
 
@@ -38,8 +39,31 @@ def _save_encodes(bench: pathlib.Path, inputs: list[pathlib.Path], width: int, h
     save_dir.mkdir(exist_ok=True)
     document = save_dir / f"{'_'.join(args)}.json"
     subprocess.run([bench, f"--dims={width}x{height}", f"--save-dir={save_dir}",
-                    f"--output={document}", *args, *inputs], check=True)
+                    f"--output={document}", *args, *inputs], check=True, stderr=subprocess.PIPE,
+                   text=True)
     return encoded_files.read_document(document)[1]
+
+
+def _decode_files(sources: list[cp.Source],
+                  files: list[encoded_files.EncodedFile]) -> list[np.ndarray]:
+    return [image
+            for job in qb.file_jobs(sources, files)
+            for image_job, gpu_decoded in qb.decode_on_gpu(job, device=0)
+            for image in qb.load_files(image_job, gpu_decoded)[1]]
+
+
+def _edge_sequence(path: pathlib.Path, width: int, height: int, frames: int,
+                   colour: cp.Colour) -> list[cp.Source]:
+    """A sequence of a vertical edge between flat areas, whose samples change by frame."""
+    def edge(plane_height: int, plane_width: int, left: int, right: int) -> bytes:
+        columns = np.where(np.arange(plane_width) < plane_width // 2, left, right)
+        return np.broadcast_to(columns, (plane_height, plane_width)).astype(np.uint8).tobytes()
+
+    chroma = ((height + 1) // 2, (width + 1) // 2)
+    path.write_bytes(b"".join(
+        edge(height, width, 60 + i, 190 - i) + edge(*chroma, 100 + i, 150) + edge(*chroma, 170, 90)
+        for i in range(frames)))
+    return cp.yuv_sources([path], width, height, 0, frames, colour)
 
 
 def _gradient(width: int, height: int) -> np.ndarray:
@@ -133,26 +157,18 @@ class DecodeJpeg2000Test(unittest.TestCase):
                              "--codec=nvjpeg2000", "--quality=100")
 
     def _edge_source(self, width: int, height: int, colour: cp.Colour) -> cp.Source:
-        # At quality 100 a vertical edge passes through the irreversible
-        # transform unchanged.
-        def edge(plane_height: int, plane_width: int, left: int, right: int) -> np.ndarray:
-            columns = np.where(np.arange(plane_width) < plane_width // 2, left, right)
-            return np.broadcast_to(columns, (plane_height, plane_width)).astype(np.uint8)
-
-        chroma = ((height + 1) // 2, (width + 1) // 2)
         path = self.tmp / f"edge_{width}x{height}_{colour.matrix}.yuv"
-        path.write_bytes(edge(height, width, 60, 190).tobytes()
-                         + edge(*chroma, 100, 150).tobytes() + edge(*chroma, 170, 90).tobytes())
-        [source] = cp.yuv_sources([path], width, height, 0, 1, colour)
+        [source] = _edge_sequence(path, width, height, 1, colour)
         return source
 
     def test_lossless_signal_reproduces_the_reference(self) -> None:
+        # At quality 100 a vertical edge passes through the irreversible
+        # transform unchanged.
         for width, height in ((256, 128), (259, 45)):
             for colour in (cp.Colour(), cp.Colour("bt601", "limited", "left")):
                 with self.subTest(width=width, height=height, colour=colour):
                     source = self._edge_source(width, height, colour)
-                    [job] = qb.file_jobs([source], self._encode(source))
-                    _, [decoded] = qb.load_files(job, qb.decode_files_on_gpu(job, device=0))
+                    [decoded] = _decode_files([source], self._encode(source))
                     np.testing.assert_array_equal(decoded, source.load().rgb())
 
     def test_scores_files_saved_by_the_benchmark_program(self) -> None:
@@ -168,6 +184,115 @@ class DecodeJpeg2000Test(unittest.TestCase):
         [file] = self._encode(self._edge_source(256, 128, cp.Colour()))
         with self.assertRaisesRegex(RuntimeError, "StreamParse"):
             pynvjpeg2000.decode_420(file.read()[:-100])
+
+
+class DecodeVideoTest(unittest.TestCase):
+    CODECS = {"nvenc-hevc": "hevc", "nvenc-av1": "av1"}
+    MIN_QP = {"nvenc-hevc": 0, "nvenc-av1": 1}
+
+    def setUp(self) -> None:
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        self.tmp = pathlib.Path(tmp_dir.name)
+
+    def _encode(self, sources: list[cp.Source], codec: str, qp: int,
+                *args: str) -> list[encoded_files.EncodedFile]:
+        """Skips the test if the GPU has no encoder for `codec`."""
+        raw = []
+        for source in sources:
+            path, frame = cp.write_nv12(source, self.tmp)
+            raw.append(path)
+        try:
+            return _save_encodes(ENCODE_BENCH, raw, frame.width, frame.height, self.tmp / "saved",
+                                 f"--codec={codec}", f"--qp={qp}", *args)
+        except subprocess.CalledProcessError as error:
+            if "this GPU has no" in error.stderr:
+                self.skipTest(error.stderr.splitlines()[-1])
+            raise
+
+    def _test_lossless_signal(self, codec: str) -> None:
+        # At the least QP an edge between two transform blocks passes through unchanged. The
+        # decoder crops the second size, which is not a multiple of 16.
+        for width, height in ((256, 192), (384, 216)):
+            for colour in (cp.Colour(), cp.Colour("bt601", "limited", "left")):
+                sources = _edge_sequence(
+                    self.tmp / f"edge_{width}x{height}_{colour.matrix}.yuv", width, height, 3,
+                    colour)
+                for mode in ("intra", "inter"):
+                    with self.subTest(width=width, height=height, colour=colour, mode=mode):
+                        files = self._encode(sources, codec, self.MIN_QP[codec], f"--mode={mode}")
+                        self.assertEqual(len(files), 3 if mode == "intra" else 1)
+                        for source, decoded in zip(sources, _decode_files(sources, files),
+                                                   strict=True):
+                            np.testing.assert_array_equal(decoded, source.load().rgb())
+
+    def test_lossless_hevc_signal_reproduces_the_reference(self) -> None:
+        self._test_lossless_signal("nvenc-hevc")
+
+    def test_lossless_av1_signal_reproduces_the_reference(self) -> None:
+        self._test_lossless_signal("nvenc-av1")
+
+    def _gradient_sources(self, frames: int) -> list[cp.Source]:
+        sources = []
+        for index in range(frames):
+            path = self.tmp / f"gradient{index}.png"
+            Image.fromarray(np.roll(_gradient(320, 192), 4 * index, axis=1)).save(path)
+            sources.append(cp.PngSource(path, cp.NATIVE))
+        return sources
+
+    def _test_streams(self, codec: str) -> None:
+        sources = self._gradient_sources(3)
+        [stream] = self._encode(sources, codec, 20, "--mode=inter", "--preset=1")
+        rows = qb.score_files(qb.file_jobs(sources, [stream]), qb.BenchConfig(), jobs=2)
+        self.assertEqual([row.image for row in rows], [source.name for source in sources])
+        for row in rows:
+            self.assertEqual((row.codec, row.param, row.preset, row.mode, row.spatial_aq),
+                             (codec, "qp=20", 1, "inter", False))
+            self.assertEqual((row.frames, row.coded_bytes), (3, len(stream.read())))
+            self.assertAlmostEqual(row.bpp, 8 * row.coded_bytes / (3 * 320 * 192))
+            self.assertGreater(row.psnr_y, 35.0)
+
+    def test_scores_every_frame_of_an_hevc_stream(self) -> None:
+        self._test_streams("nvenc-hevc")
+
+    def test_scores_every_frame_of_an_av1_stream(self) -> None:
+        self._test_streams("nvenc-av1")
+
+    def _test_independent_streams(self, codec: str) -> None:
+        first, second = self._gradient_sources(2)
+        both = self._encode([first, second, second, first], codec, 30, "--mode=inter",
+                            "--sequence-frames=2")
+        [alone] = self._encode([second, first], codec, 30, "--mode=inter")
+        self.assertEqual(both[1].sha256, alone.sha256)
+
+    def test_hevc_streams_do_not_depend_on_the_streams_before(self) -> None:
+        self._test_independent_streams("nvenc-hevc")
+
+    def test_av1_streams_do_not_depend_on_the_streams_before(self) -> None:
+        self._test_independent_streams("nvenc-av1")
+
+    def _test_spatial_aq(self, codec: str) -> None:
+        [source] = self._gradient_sources(1)
+        [plain] = self._encode([source], codec, 30)
+        [adaptive] = self._encode([source], codec, 30, "--spatial-aq")
+        self.assertNotEqual(plain.sha256, adaptive.sha256)
+
+    def test_spatial_aq_changes_the_hevc_encoding(self) -> None:
+        self._test_spatial_aq("nvenc-hevc")
+
+    def test_spatial_aq_changes_the_av1_encoding(self) -> None:
+        self._test_spatial_aq("nvenc-av1")
+
+    def _test_truncated(self, codec: str) -> None:
+        [file] = self._encode(self._gradient_sources(1), codec, 20)
+        with self.assertRaises(RuntimeError):
+            list(pynvdec.Decoder(self.CODECS[codec], file.read()[:-100]))
+
+    def test_rejects_truncated_hevc(self) -> None:
+        self._test_truncated("nvenc-hevc")
+
+    def test_rejects_truncated_av1(self) -> None:
+        self._test_truncated("nvenc-av1")
 
 
 class MetricContractTest(unittest.TestCase):
@@ -228,6 +353,10 @@ def _row_dict(
         "ms_ssim": 0.99,
         "butteraugli": 1.0,
         "ssimulacra2": 90.0,
+        "frames": 1,
+        "preset": None,
+        "mode": None,
+        "spatial_aq": None,
     }
     if resolution is not None:
         row["resolution"] = resolution
@@ -338,8 +467,9 @@ class BenchImagesTest(unittest.TestCase):
             source = cp.PngSource(path, cp.NATIVE)
             sources.append(source)
             frame, reference = qb.prepare_frame(source)
-            job = qb.encode_image(source, frame, reference, cfg, encode, encode_references=False)
-            expected.extend(qb.score_image(job, qb.decode_image(job), cfg))
+            job, bitstreams = qb.encode_image(source, frame, reference, cfg, encode,
+                                              encode_references=False)
+            expected.extend(qb.score_image(job, qb.decode_image(job, bitstreams), cfg))
             for key in qb.cache_keys(source, cfg):
                 resolution, image, codec, param, _ = key
                 cached[key] = qb.Row(**_row_dict(image, codec, param, resolution))
