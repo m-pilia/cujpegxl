@@ -27,12 +27,14 @@ directory of its files. Every file is checked against its SHA-256, and its input
 against the frame of the dataset it was encoded from. Files encoded from the
 original RGB of an image are scored against that RGB. A file that holds a video
 stream gives one row per frame, each with the size and rate of the whole file.
+Files of the same frames given together share the work on their reference.
 
 With --save-dir every bitstream encoded here is saved, with the run document
 that --encoded reads.
 
-Encoding, decoding on the GPU and the GPU metrics run in the main process;
-loading the frames and decoding on the CPU run in --jobs worker processes.
+Encoding, decoding on the GPU, the conversion to RGB and the metrics run in the
+main process; loading the frames and decoding on the CPU run in --jobs worker
+processes.
 
 The rows go to a run document (tools/metadata/run_metadata.h). With
 --cached-input, its metadata also holds the cached document's metadata, the
@@ -45,7 +47,7 @@ import argparse
 import collections
 import concurrent.futures
 import dataclasses
-import hashlib
+import functools
 import itertools
 import json
 import multiprocessing
@@ -78,7 +80,7 @@ LIBJXL_EFFORT = 7
 REFERENCE_420 = "rgb"
 REFERENCE_ORIGINAL = "original-rgb"
 
-# Bounds the decoded images that a worker holds at once.
+# Bounds the decoders and decoded images held at once.
 MAX_FILES_PER_JOB = 16
 
 
@@ -158,38 +160,35 @@ def compression_ratio(coded_bytes: int, pixels: int) -> float:
     return pixels * 3 / coded_bytes
 
 
-# Luma, Cb and Cr.
+# Luma, Cb and Cr of decoded 4:2:0 samples.
 Planes = tuple[np.ndarray, np.ndarray, np.ndarray]
+# The output of a decoder: 4:2:0 samples or RGB.
+Decoded = Planes | np.ndarray
 
 
-def planes_to_rgb(planes: Planes, colour: cp.Colour) -> np.ndarray:
-    """Convert decoded 4:2:0 samples of `colour` to RGB.
+def planes_to_rgb(planes: Planes, colour: cp.Colour, device: int) -> np.ndarray:
+    """Convert 4:2:0 samples of `colour` to RGB, as corpus_prep.nv12_to_rgb does.
 
-    They are converted by the function that builds the reference, chroma
-    upsampling included, whatever colour description the bitstream gives: the
-    codecs store the samples of their input.
+    The reference and the decoded samples are both converted here, whatever colour
+    description the bitstream gives: the codecs store the samples of their input.
     """
-    luma, cb, cr = planes
-    height, width = luma.shape
-    return cp.Nv12Frame(cp.nv12_bytes(luma, cb, cr), width, height, colour).rgb()
+    matrix, offset = cp.rgb_conversion(colour)
+    return pygpumetrics.ycbcr420_to_rgb(*planes, matrix, offset,
+                                        cp.chroma_coordinates(colour.siting), device)
 
 
-def decode_jpeg(jpeg: bytes, colour: cp.Colour) -> np.ndarray:
-    return planes_to_rgb(pylibjpeg.decode_420(jpeg), colour)
+def frame_rgb(frame: cp.Nv12Frame, device: int) -> np.ndarray:
+    nv12 = np.frombuffer(frame.data, dtype=np.uint8)
+    return planes_to_rgb(cp.nv12_planes(nv12, frame.width, frame.height), frame.colour, device)
 
 
-def decode_jxl(jxl: bytes, colour: cp.Colour) -> np.ndarray:
-    return pylibjxl.decode(jxl)
-
-
-CPU_DECODERS: dict[str, Callable[[bytes, cp.Colour], np.ndarray]] = {
-    "cujpegxl": decode_jxl,
-    "gjxl": decode_jxl,
-    "libjxl": decode_jxl,
-    "nvjpeg": decode_jpeg,
+CPU_DECODERS: dict[str, Callable[[bytes], Decoded]] = {
+    "cujpegxl": pylibjxl.decode,
+    "gjxl": pylibjxl.decode,
+    "libjxl": pylibjxl.decode,
+    "nvjpeg": pylibjpeg.decode_420,
 }
-# These take the CUDA device, give the frames of the file and leave their
-# conversion to RGB to a worker.
+# These take the CUDA device and give the frames of the file.
 GPU_DECODERS: dict[str, Callable[[bytes, int], Iterator[Planes]]] = {
     "nvenc-av1": lambda data, device: pynvdec.Decoder("av1", data, device),
     "nvenc-hevc": lambda data, device: pynvdec.Decoder("hevc", data, device),
@@ -224,16 +223,9 @@ class ImageJob:
     encoded: list[Encoded]
 
 
-def prepare_frame(source: cp.Source) -> tuple[cp.Nv12Frame, np.ndarray]:
-    """Return the NV12 frame of `source` and its RGB reconstruction."""
-    frame = source.load()
-    return frame, frame.rgb()
-
-
 def encode_image(
     source: cp.Source,
     frame: cp.Nv12Frame,
-    reference: np.ndarray,
     cfg: BenchConfig,
     encode_cujpegxl: CujpegxlFn,
     encode_references: bool,
@@ -243,6 +235,7 @@ def encode_image(
     The bitstreams are returned in the order of the job's encodings.
     """
     nv12 = np.frombuffer(frame.data, dtype=np.uint8)
+    reference = frame_rgb(frame, cfg.device)
     bitstreams = [("cujpegxl", {"distance": d}, encode_cujpegxl(frame, d))
                   for d in cfg.distances]
     for codec, settings in cfg.cached_settings() if encode_references else []:
@@ -253,7 +246,7 @@ def encode_image(
                                    cfg.device)
         bitstreams.append((codec, settings, data))
     encoded = [Encoded(codec, settings, platform.node(), len(data),
-                       hashlib.sha256(data).hexdigest())
+                       encoded_files.sha256(data))
                for codec, settings, data in bitstreams]
     return (ImageJob(source, frame.colour, REFERENCE_420, reference, encoded),
             [data for _, _, data in bitstreams])
@@ -269,17 +262,17 @@ def save_encoded(job: ImageJob, bitstreams: list[bytes], frame: cp.Nv12Frame,
                              ".jpg" if e.codec == "nvjpeg" else ".jxl", data)
 
 
-def decode_image(job: ImageJob, bitstreams: list[bytes]) -> list[np.ndarray]:
-    """Decode the `bitstreams` of `job` on the CPU."""
-    return [CPU_DECODERS[e.codec](data, job.colour)
-            for e, data in zip(job.encoded, bitstreams, strict=True)]
+def decode_on_cpu(codecs: list[str], bitstreams: list[bytes]) -> list[Decoded]:
+    return [CPU_DECODERS[codec](data) for codec, data in zip(codecs, bitstreams, strict=True)]
 
 
-def score_image(job: ImageJob, decoded: list[np.ndarray], cfg: BenchConfig) -> list[Row]:
+def score_image(job: ImageJob, decoded: list[Decoded], cfg: BenchConfig) -> list[Row]:
     """The rows of `job`, with the GPU metrics of its `decoded` images."""
     height, width, _ = job.reference.shape
+    images = [image if isinstance(image, np.ndarray)
+              else planes_to_rgb(image, job.colour, cfg.device) for image in decoded]
     rows = []
-    for e, scores in zip(job.encoded, pygpumetrics.score(job.reference, decoded, cfg.device),
+    for e, scores in zip(job.encoded, pygpumetrics.score(job.reference, images, cfg.device),
                          strict=True):
         pixels = width * height * e.frames
         rows.append(Row(
@@ -325,6 +318,15 @@ def worker_pool(jobs: int) -> concurrent.futures.ProcessPoolExecutor:
         jobs, mp_context=multiprocessing.get_context("spawn"))
 
 
+def results_ahead(submissions: Iterator[concurrent.futures.Future], ahead: int) -> Iterator:
+    """The results of `submissions` in order, with at most `ahead` of them submitted early."""
+    pending = collections.deque(itertools.islice(submissions, ahead))
+    while pending:
+        result = pending.popleft().result()
+        pending.extend(itertools.islice(submissions, 1))
+        yield result
+
+
 def bench_images(
     sources: list[cp.Source],
     cfg: BenchConfig,
@@ -333,10 +335,10 @@ def bench_images(
     writer: encoded_files.EncodedFileWriter | None,
     jobs: int,
 ) -> list[Row]:
-    """Encode and run the GPU metrics here; prepare and decode in workers.
+    """Encode and run the GPU metrics here; load and decode in workers.
 
     The GPU codecs and metrics share this process's single CUDA context. Frames
-    are prepared at most `jobs` ahead and at most 2 * `jobs` images are decoding,
+    are loaded at most `jobs` ahead and at most 2 * `jobs` images are decoding,
     to bound the memory held by queued frames, references and decoded images.
     Rows are returned in frame order, as with a serial run.
     """
@@ -350,18 +352,16 @@ def bench_images(
         rows.extend(cached_rows)
 
     with worker_pool(jobs) as pool:
-        submissions = (pool.submit(prepare_frame, source) for source in sources)
-        prepared = collections.deque(itertools.islice(submissions, jobs))
-        for source in sources:
-            frame, reference = prepared.popleft().result()
-            prepared.extend(itertools.islice(submissions, 1))
-            job, bitstreams = encode_image(source, frame, reference, cfg, encode_cujpegxl,
+        frames = results_ahead((pool.submit(source.load) for source in sources), jobs)
+        for source, frame in zip(sources, frames, strict=True):
+            job, bitstreams = encode_image(source, frame, cfg, encode_cujpegxl,
                                            encode_references=cached is None)
             if writer is not None:
                 save_encoded(job, bitstreams, frame, writer)
             cached_rows = [] if cached is None else [cached[key]
                                                      for key in cache_keys(source, cfg)]
-            pending.append((job, pool.submit(decode_image, job, bitstreams), cached_rows))
+            decoding = pool.submit(decode_on_cpu, [e.codec for e in job.encoded], bitstreams)
+            pending.append((job, decoding, cached_rows))
             if len(pending) > 2 * jobs:
                 collect_oldest()
         while pending:
@@ -371,22 +371,16 @@ def bench_images(
 
 @dataclass(frozen=True)
 class FileJob:
-    source: cp.Source
+    """Files that each hold the frames of `sources`, in their order."""
+
+    sources: list[cp.Source]
     reference_format: str
     files: list[encoded_files.EncodedFile]
 
 
-@dataclass(frozen=True)
-class StreamJob:
-    """A file that holds the frames of several sources, in their order."""
-
-    sources: list[cp.Source]
-    file: encoded_files.EncodedFile
-
-
 def file_jobs(sources: list[cp.Source],
-              files: list[encoded_files.EncodedFile]) -> list[FileJob | StreamJob]:
-    """Group `files` by the image and reference they are scored against.
+              files: list[encoded_files.EncodedFile]) -> list[FileJob]:
+    """Group `files` by the frames and reference they are scored against.
 
     ValueError unless every file was encoded from a frame of `sources`, by a
     codec with a decoder, and every source has files.
@@ -394,8 +388,8 @@ def file_jobs(sources: list[cp.Source],
     frames = {cp.frame_file_name(source, frame_format):
               (index, REFERENCE_ORIGINAL if frame_format == "original-rgb" else REFERENCE_420)
               for index, source in enumerate(sources) for frame_format in cp.FRAME_SUFFIXES}
-    groups: dict[tuple[int, str], list[encoded_files.EncodedFile]] = collections.defaultdict(list)
-    streams = []
+    groups: dict[tuple[tuple[int, ...], str], list[encoded_files.EncodedFile]] = (
+        collections.defaultdict(list))
     encoded_sources = set()
     for file in files:
         if file.codec not in CPU_DECODERS | GPU_DECODERS:
@@ -403,82 +397,78 @@ def file_jobs(sources: list[cp.Source],
         for name in file.frames:
             if name not in frames:
                 raise ValueError(f"{file.path}: its input {name} is not in the dataset")
-        inputs = [frames[name] for name in file.frames]
-        encoded_sources.update(index for index, _ in inputs)
-        if len(inputs) == 1:
-            groups[inputs[0]].append(file)
-        else:
-            streams.append(StreamJob([sources[index] for index, _ in inputs], file))
+        indices, reference_formats = zip(*(frames[name] for name in file.frames), strict=True)
+        [reference_format] = set(reference_formats)
+        encoded_sources.update(indices)
+        groups[indices, reference_format].append(file)
     missing = [cp.frame_stem(source) for index, source in enumerate(sources)
                if index not in encoded_sources]
     if missing:
         raise ValueError(f"no encoded files of: {', '.join(missing)}")
-    return [FileJob(sources[index], reference_format, list(batch))
-            for (index, reference_format), group in sorted(groups.items())
-            for batch in itertools.batched(group, MAX_FILES_PER_JOB)] + streams
+    return [FileJob([sources[index] for index in indices], reference_format, list(batch))
+            for (indices, reference_format), group in sorted(groups.items())
+            for batch in itertools.batched(group, MAX_FILES_PER_JOB)]
 
 
-def decode_on_gpu(job: FileJob | StreamJob, device: int,
-                  ) -> Iterator[tuple[FileJob, dict[pathlib.Path, Planes]]]:
-    """Yield `job`, or one job per frame of a stream, with the files decoded by the GPU."""
-    if isinstance(job, FileJob):
-        decoded = {}
-        for file in job.files:
-            if file.codec in GPU_DECODERS:
-                [decoded[file.path]] = GPU_DECODERS[file.codec](file.read(), device)
-        yield job, decoded
-        return
-    frames = GPU_DECODERS[job.file.codec](job.file.read(), device)
-    for source, planes in zip(job.sources, frames, strict=True):
-        yield FileJob(source, REFERENCE_420, [job.file]), {job.file.path: planes}
+@dataclass
+class LoadedFrame:
+    frame: cp.Nv12Frame
+    # None unless it is the reference.
+    original_rgb: np.ndarray | None
+    # The images of the files decoded on the CPU.
+    decoded: dict[pathlib.Path, Decoded]
 
 
-def load_files(job: FileJob, gpu_decoded: dict[pathlib.Path, Planes],
-               ) -> tuple[ImageJob, list[np.ndarray]]:
-    """Read the files of `job`, checking them and their inputs, and return their RGB.
+def load_frame(source: cp.Source, reference_format: str,
+               cpu_files: list[encoded_files.EncodedFile]) -> LoadedFrame:
+    return LoadedFrame(
+        source.load(),
+        source.original_rgb() if reference_format == REFERENCE_ORIGINAL else None,
+        {file.path: CPU_DECODERS[file.codec](file.read()) for file in cpu_files})
 
-    Files not in `gpu_decoded` are decoded here.
+
+def check_inputs(source: cp.Source, files: list[encoded_files.EncodedFile],
+                 inputs: dict[str, bytes | np.ndarray]) -> None:
+    """ValueError unless `files` were encoded from `inputs`, the frame of `source` by format."""
+    names = {cp.frame_file_name(source, frame_format): frame_format for frame_format in inputs}
+    sha256 = functools.cache(lambda name: encoded_files.sha256(inputs[names[name]]))
+    for file in files:
+        [name] = names.keys() & file.frames.keys()
+        file.check_input(name, sha256(name))
+
+
+def decode_files(job: FileJob, loaded_frames: Iterator[LoadedFrame], device: int,
+                 ) -> Iterator[tuple[ImageJob, list[Decoded]]]:
+    """The images of the files of `job`, by frame, once their inputs are checked."""
+    gpu_files = [file for file in job.files if file.codec in GPU_DECODERS]
+    gpu_frames = [GPU_DECODERS[file.codec](file.read(), device) for file in gpu_files]
+    encoded = [Encoded(file.codec, file.settings, file.platform, file.coded_bytes, file.sha256,
+                       file.path.name, len(file.frames)) for file in job.files]
+    for source, loaded, *gpu_decoded in zip(job.sources, loaded_frames, *gpu_frames, strict=True):
+        frame = loaded.frame
+        reference = (frame_rgb(frame, device) if loaded.original_rgb is None
+                     else loaded.original_rgb)
+        check_inputs(source, job.files, {"nv12": frame.data, job.reference_format: reference})
+        decoded = loaded.decoded | {file.path: planes for file, planes
+                                    in zip(gpu_files, gpu_decoded, strict=True)}
+        yield (ImageJob(source, frame.colour, job.reference_format, reference, encoded),
+               [decoded[file.path] for file in job.files])
+
+
+def score_files(jobs_of_files: list[FileJob], cfg: BenchConfig, jobs: int) -> list[Row]:
+    """Load the frames and decode on the CPU in workers, at most `jobs` frames at once.
+
+    The rest runs here, on the GPU.
     """
-    frame = job.source.load()
-    frames: dict[str, bytes] = {}
-
-    def raw_frame(frame_format: str) -> bytes:
-        if frame_format not in frames:
-            frames[frame_format] = cp.raw_frame(job.source, frame, frame_format)
-        return frames[frame_format]
-
-    formats = {cp.frame_file_name(job.source, name): name for name in cp.FRAME_SUFFIXES}
-    encoded = []
-    decoded = []
-    for file in job.files:
-        [frame_name] = formats.keys() & file.frames.keys()
-        file.check_input(frame_name, raw_frame(formats[frame_name]))
-        encoded.append(Encoded(file.codec, file.settings, file.platform, file.coded_bytes,
-                               file.sha256, file.path.name, len(file.frames)))
-        decoded.append(planes_to_rgb(gpu_decoded[file.path], frame.colour)
-                       if file.path in gpu_decoded
-                       else CPU_DECODERS[file.codec](file.read(), frame.colour))
-    reference = np.frombuffer(raw_frame(job.reference_format), dtype=np.uint8).reshape(
-        frame.height, frame.width, 3)
-    return ImageJob(job.source, frame.colour, job.reference_format, reference, encoded), decoded
-
-
-def score_files(jobs_of_files: list[FileJob | StreamJob], cfg: BenchConfig, jobs: int) -> list[Row]:
-    """Load and decode in workers, at most `jobs` at once.
-
-    The GPU decoders and metrics run here.
-    """
-    rows: list[Row] = []
     with worker_pool(jobs) as pool:
-        submissions = (pool.submit(load_files, image_job, gpu_decoded)
-                       for job in jobs_of_files
-                       for image_job, gpu_decoded in decode_on_gpu(job, cfg.device))
-        pending = collections.deque(itertools.islice(submissions, jobs))
-        while pending:
-            image, decoded = pending.popleft().result()
-            pending.extend(itertools.islice(submissions, 1))
-            rows.extend(score_image(image, decoded, cfg))
-    return rows
+        loaded_frames = results_ahead(
+            (pool.submit(load_frame, source, job.reference_format,
+                         [file for file in job.files if file.codec in CPU_DECODERS])
+             for job in jobs_of_files for source in job.sources), jobs)
+        return [row for job in jobs_of_files
+                for image, decoded in decode_files(
+                    job, itertools.islice(loaded_frames, len(job.sources)), cfg.device)
+                for row in score_image(image, decoded, cfg)]
 
 
 def load_cached_rows(

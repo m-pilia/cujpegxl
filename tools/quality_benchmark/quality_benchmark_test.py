@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import itertools
 import pathlib
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ from PIL import Image
 import corpus_prep as cp
 import encoded_files
 import pygpumetrics
+import pylibjpeg
 import pylibjxl
 import pynvdec
 import pynvjpeg
@@ -46,10 +48,17 @@ def _save_encodes(bench: pathlib.Path, inputs: list[pathlib.Path], width: int, h
 
 def _decode_files(sources: list[cp.Source],
                   files: list[encoded_files.EncodedFile]) -> list[np.ndarray]:
-    return [image
+    """The RGB of files that the GPU decodes."""
+    return [qb.planes_to_rgb(planes, sources[0].colour, device=0)
             for job in qb.file_jobs(sources, files)
-            for image_job, gpu_decoded in qb.decode_on_gpu(job, device=0)
-            for image in qb.load_files(image_job, gpu_decoded)[1]]
+            for _, decoded in qb.decode_files(
+                job, (qb.load_frame(source, job.reference_format, []) for source in job.sources),
+                device=0)
+            for planes in decoded]
+
+
+def _decode_jpeg(jpeg: bytes, colour: cp.Colour) -> np.ndarray:
+    return qb.planes_to_rgb(pylibjpeg.decode_420(jpeg), colour, device=0)
 
 
 def _edge_sequence(path: pathlib.Path, width: int, height: int, frames: int,
@@ -97,6 +106,23 @@ class Nv12ToRgbTest(unittest.TestCase):
         self.assertLess(np.mean(np.abs(luma.astype(int) - recon_luma.astype(int))), 1.0)
 
 
+class FrameRgbTest(unittest.TestCase):
+    def test_equals_the_conversion_of_the_corpus(self) -> None:
+        rng = np.random.default_rng(0)
+        for width, height in ((1024, 512), (259, 45), (1, 1)):
+            nv12 = rng.integers(0, 256, cp.yuv420_frame_bytes(width, height), dtype=np.uint8)
+            for colour in itertools.starmap(
+                    cp.Colour, itertools.product(cp.MATRICES, cp.RANGES, cp.SITINGS)):
+                with self.subTest(width=width, height=height, colour=colour):
+                    frame = cp.Nv12Frame(nv12.tobytes(), width, height, colour)
+                    np.testing.assert_array_equal(qb.frame_rgb(frame, device=0), frame.rgb())
+
+    def test_rejects_chroma_of_other_dimensions(self) -> None:
+        luma, chroma = np.zeros((4, 4), np.uint8), np.zeros((2, 2), np.uint8)
+        with self.assertRaisesRegex(ValueError, "half the luma"):
+            qb.planes_to_rgb((luma, chroma, chroma[:1]), cp.Colour(), device=0)
+
+
 class DecodeJpegTest(unittest.TestCase):
     def test_lossless_signal_reproduces_the_reference(self) -> None:
         # At quality 100 a block of equal samples passes through JPEG unchanged.
@@ -113,20 +139,20 @@ class DecodeJpegTest(unittest.TestCase):
             for colour in (cp.Colour(), cp.Colour("bt601", "limited", "left")):
                 with self.subTest(width=width, height=height, colour=colour):
                     np.testing.assert_array_equal(
-                        qb.decode_jpeg(jpeg, colour),
+                        _decode_jpeg(jpeg, colour),
                         cp.Nv12Frame(nv12, width, height, colour).rgb())
 
     def test_rejects_other_chroma_subsampling(self) -> None:
         buffer = io.BytesIO()
         Image.fromarray(_gradient(64, 64)).save(buffer, "JPEG", subsampling=0)
         with self.assertRaisesRegex(ValueError, "not 4:2:0"):
-            qb.decode_jpeg(buffer.getvalue(), cp.Colour())
+            _decode_jpeg(buffer.getvalue(), cp.Colour())
 
     def test_rejects_truncated_files(self) -> None:
         nv12 = np.frombuffer(cp.rgb_to_nv12(_gradient(64, 64)), dtype=np.uint8)
         jpeg = pynvjpeg.encode(nv12, 64, 64, 90)
         with self.assertRaisesRegex(RuntimeError, "corrupt"):
-            qb.decode_jpeg(jpeg[:-100], cp.Colour())
+            _decode_jpeg(jpeg[:-100], cp.Colour())
 
 
     def test_huffman_tables_change_the_size_only(self) -> None:
@@ -139,8 +165,8 @@ class DecodeJpegTest(unittest.TestCase):
                               "--quality=80", f"--huffman={tables}")[0].read()
                 for tables in ("default", "optimized"))
         self.assertLess(len(optimized), len(default))
-        np.testing.assert_array_equal(qb.decode_jpeg(optimized, cp.Colour()),
-                                      qb.decode_jpeg(default, cp.Colour()))
+        np.testing.assert_array_equal(_decode_jpeg(optimized, cp.Colour()),
+                                      _decode_jpeg(default, cp.Colour()))
 
 
 class DecodeJpeg2000Test(unittest.TestCase):
@@ -257,6 +283,15 @@ class DecodeVideoTest(unittest.TestCase):
 
     def test_scores_every_frame_of_an_av1_stream(self) -> None:
         self._test_streams("nvenc-av1")
+
+    def test_streams_scored_together_score_as_alone(self) -> None:
+        sources = self._gradient_sources(3)
+        streams = [file for qp in (20, 40)
+                   for file in self._encode(sources, "nvenc-hevc", qp, "--mode=inter")]
+        together = qb.score_files(qb.file_jobs(sources, streams), qb.BenchConfig(), jobs=2)
+        alone = [qb.score_files(qb.file_jobs(sources, [stream]), qb.BenchConfig(), jobs=1)
+                 for stream in streams]
+        self.assertEqual(together, [row for rows in zip(*alone, strict=True) for row in rows])
 
     def _test_independent_streams(self, codec: str) -> None:
         first, second = self._gradient_sources(2)
@@ -466,10 +501,10 @@ class BenchImagesTest(unittest.TestCase):
             Image.fromarray(np.roll(_gradient(640, 360), 97 * index, axis=1)).save(path)
             source = cp.PngSource(path, cp.NATIVE)
             sources.append(source)
-            frame, reference = qb.prepare_frame(source)
-            job, bitstreams = qb.encode_image(source, frame, reference, cfg, encode,
+            job, bitstreams = qb.encode_image(source, source.load(), cfg, encode,
                                               encode_references=False)
-            expected.extend(qb.score_image(job, qb.decode_image(job, bitstreams), cfg))
+            decoded = [pylibjxl.decode(data) for data in bitstreams]
+            expected.extend(qb.score_image(job, decoded, cfg))
             for key in qb.cache_keys(source, cfg):
                 resolution, image, codec, param, _ = key
                 cached[key] = qb.Row(**_row_dict(image, codec, param, resolution))
@@ -531,9 +566,9 @@ class EncodedFilesTest(unittest.TestCase):
 
     def test_scores_files_saved_by_the_benchmark_program(self):
         [source] = sources = self.sources[:1]
-        frame, reference = qb.prepare_frame(source)
+        frame = source.load()
         raw = self.tmp / cp.frame_file_name(source, "rgb")
-        raw.write_bytes(reference.tobytes())
+        raw.write_bytes(frame.rgb().tobytes())
         files = [file for codec in ("libjxl", "gjxl")
                  for file in _save_encodes(RGB_BENCH, [raw], frame.width, frame.height, self.saved,
                                            f"--codec={codec}", "--distance=1", "--effort=3")]

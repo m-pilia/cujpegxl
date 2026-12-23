@@ -149,6 +149,14 @@ def nv12_bytes(luma: np.ndarray, cb: np.ndarray, cr: np.ndarray) -> bytes:
     return luma.tobytes() + chroma.tobytes()
 
 
+def nv12_planes(nv12: np.ndarray, width: int, height: int,
+                ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Views of the luma, Cb and Cr samples of a frame."""
+    luma_bytes = width * height
+    chroma = nv12[luma_bytes:].reshape((height + 1) // 2, -1)
+    return nv12[:luma_bytes].reshape(height, width), chroma[:, 0::2], chroma[:, 1::2]
+
+
 def _halve_chroma(plane: np.ndarray, siting: str) -> np.ndarray:
     height, width = plane.shape
     rows = plane.reshape(height // 2, 2, width // 2, 2).mean(axis=1)
@@ -165,11 +173,11 @@ def rgb_to_nv12(rgb: np.ndarray) -> bytes:
 
 
 def _linear_upsample(plane: np.ndarray, height: int, width: int, siting: str) -> np.ndarray:
+    x_offset, y_offset = chroma_coordinates(siting)
     # Match the encoder's clamped linear texture sampling: pixel g reads the
     # chroma texture at g / 2 + offset, whose texel i is centred at i + 0.5.
     result = plane.astype(np.float64)
-    for axis, (size, offset) in enumerate(((height, _CHROMA_OFFSETS["center"]),
-                                           (width, _CHROMA_OFFSETS[siting]))):
+    for axis, (size, offset) in enumerate(((height, y_offset), (width, x_offset))):
         n = result.shape[axis]
         coord = 0.5 * np.arange(size) + (offset - 0.5)
         i0 = np.floor(coord).astype(np.intp)
@@ -180,13 +188,23 @@ def _linear_upsample(plane: np.ndarray, height: int, width: int, siting: str) ->
     return result
 
 
+def rgb_conversion(colour: Colour) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """The matrix and the offset with which RGB = matrix @ (Y'CbCr - offset), on the 8-bit scale."""
+    matrix = _RGB_FROM_YCBCR[colour.matrix]
+    if colour.range == "limited":
+        return matrix * [255.0 / 219.0, 255.0 / 224.0, 255.0 / 224.0], (16.0, 128.0, 128.0)
+    return matrix, (0.0, 128.0, 128.0)
+
+
 def ycbcr_to_rgb(ycbcr: np.ndarray, colour: Colour) -> np.ndarray:
     """The RGB of Y'CbCr samples given as floats on the 8-bit scale, in (..., 3)."""
-    if colour.range == "limited":
-        centred = (ycbcr - [16.0, 128.0, 128.0]) * [255.0 / 219.0, 255.0 / 224.0, 255.0 / 224.0]
-    else:
-        centred = ycbcr - [0.0, 128.0, 128.0]
-    return _round_u8(centred @ _RGB_FROM_YCBCR[colour.matrix].T)
+    matrix, offset = rgb_conversion(colour)
+    return _round_u8((ycbcr - offset) @ matrix.T)
+
+
+def chroma_coordinates(siting: str) -> tuple[float, float]:
+    """The chroma texture coordinates (x, y) of the first pixel's centre."""
+    return _CHROMA_OFFSETS[siting], _CHROMA_OFFSETS["center"]
 
 
 def nv12_to_rgb(nv12: bytes | np.ndarray, width: int, height: int,
@@ -195,11 +213,10 @@ def nv12_to_rgb(nv12: bytes | np.ndarray, width: int, height: int,
         buf = np.asarray(nv12, dtype=np.uint8).ravel()
     else:
         buf = np.frombuffer(nv12, dtype=np.uint8)
-    luma = buf[: width * height].reshape(height, width).astype(np.float64)
-    inter = buf[width * height :].reshape((height + 1) // 2, -1)
-    cb_up = _linear_upsample(inter[:, 0::2], height, width, colour.siting)
-    cr_up = _linear_upsample(inter[:, 1::2], height, width, colour.siting)
-    return ycbcr_to_rgb(np.stack([luma, cb_up, cr_up], axis=-1), colour)
+    luma, cb, cr = nv12_planes(buf, width, height)
+    cb_up = _linear_upsample(cb, height, width, colour.siting)
+    cr_up = _linear_upsample(cr, height, width, colour.siting)
+    return ycbcr_to_rgb(np.stack([luma.astype(np.float64), cb_up, cr_up], axis=-1), colour)
 
 
 def yuv420_frame_bytes(width: int, height: int) -> int:

@@ -33,9 +33,9 @@ class EncodedFilesTest(unittest.TestCase):
                           ["seq_f7_native.nv12"]))
         self.assertEqual(file.read(), b"coded")
         self.assertEqual(file.coded_bytes, 5)
-        file.check_input("seq_f7_native.nv12", bytes(6))
+        file.check_input("seq_f7_native.nv12", encoded_files.sha256(bytes(6)))
         with self.assertRaises(ValueError):
-            file.check_input("seq_f7_native.nv12", bytes(5))
+            file.check_input("seq_f7_native.nv12", encoded_files.sha256(bytes(5)))
 
     def test_rejects_altered_files(self):
         (self.dir / self.name).write_bytes(b"other")

@@ -49,12 +49,14 @@ cuda_library(
         "gpu_butteraugli.cu",
         "gpu_ms_ssim.cu",
         "gpu_scorer.cu",
+        "gpu_ycbcr.cu",
     ],
     hdrs = [
         "gpu_butteraugli.h",
         "gpu_ms_ssim.h",
         "gpu_scorer.h",
         "gpu_types.h",
+        "gpu_ycbcr.h",
     ],
     # cuda_library does not take the global --copt=-O3.
     copts = ["-O3"] + NO_CONTRACTION,
@@ -201,6 +203,7 @@ py_library(
     deps = [
         "//tools/corpus:corpus_prep_lib",
         "//tools/metadata:run_document",
+        requirement("numpy"),
     ],
 )
 
@@ -270,6 +273,7 @@ py_test(
     deps = [
         ":encoded_files_lib",
         ":pygpumetrics",
+        ":pylibjpeg",
         ":pylibjxl",
         ":pynvdec",
         ":pynvjpeg",

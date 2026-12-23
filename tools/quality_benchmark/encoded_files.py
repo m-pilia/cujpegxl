@@ -17,6 +17,8 @@ import hashlib
 import json
 import pathlib
 
+import numpy as np
+
 import corpus_prep as cp
 import run_document
 
@@ -25,7 +27,7 @@ DOCUMENT_NAME = "encoded.json"
 SETTINGS = ("distance", "quality", "qp", "effort", "preset", "mode", "spatial_aq")
 
 
-def _sha256(data: bytes) -> str:
+def sha256(data: bytes | np.ndarray) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
@@ -43,12 +45,12 @@ class EncodedFile:
 
     def read(self) -> bytes:
         data = self.path.read_bytes()
-        if _sha256(data) != self.sha256:
+        if sha256(data) != self.sha256:
             raise ValueError(f"{self.path} differs from the file its run document lists")
         return data
 
-    def check_input(self, frame_name: str, frame: bytes) -> None:
-        if _sha256(frame) != self.frames[frame_name]:
+    def check_input(self, frame_name: str, frame_sha256: str) -> None:
+        if frame_sha256 != self.frames[frame_name]:
             raise ValueError(f"{self.path} was encoded from another {frame_name}")
 
 
@@ -91,7 +93,7 @@ class EncodedFileWriter:
                   data: bytes) -> int:
         """Record a frame that files are encoded from; returns its index for `save`."""
         self._inputs.append({"path": cp.frame_file_name(source, frame_format),
-                             "bytes": len(data), "sha256": _sha256(data),
+                             "bytes": len(data), "sha256": sha256(data),
                              "width": frame.width, "height": frame.height})
         return len(self._inputs) - 1
 
@@ -105,7 +107,7 @@ class EncodedFileWriter:
         (self._directory / name).write_bytes(data)
         self._rows.append({"codec": codec, "width": frame["width"], "height": frame["height"],
                            "input": input_index, "file": name, "bytes": len(data),
-                           "sha256": _sha256(data), **settings})
+                           "sha256": sha256(data), **settings})
         return name
 
     def write_document(self, metadata: dict) -> None:
