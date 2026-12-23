@@ -43,6 +43,7 @@ NB_MODULE(pyrunmetadata, m) {
             return cujpegxl::tools::dataset_metadata(name, paths).dump();
         },
         "name"_a, "paths"_a);
+    m.def("resolve_invocation_path", &cujpegxl::tools::resolve_invocation_path, "path"_a);
     m.def(
         "write_run_document",
         [](const std::string& document, const std::optional<std::string>& output) {

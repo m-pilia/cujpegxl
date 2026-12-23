@@ -122,6 +122,13 @@ py_test(
 )
 
 nanobind_extension(
+    name = "pylibjpeg",
+    testonly = True,
+    srcs = ["pylibjpeg.cc"],
+    deps = ["@libjpeg_turbo//:jpeg"],
+)
+
+nanobind_extension(
     name = "pylibjxl",
     testonly = True,
     srcs = ["pylibjxl.cc"],
@@ -146,6 +153,17 @@ nanobind_extension(
 )
 
 py_library(
+    name = "encoded_files_lib",
+    testonly = True,
+    srcs = ["encoded_files.py"],
+    imports = ["."],
+    deps = [
+        "//tools/corpus:corpus_prep_lib",
+        "//tools/metadata:run_document",
+    ],
+)
+
+py_library(
     name = "quality_benchmark_lib",
     testonly = True,
     srcs = ["quality_benchmark.py"],
@@ -156,16 +174,16 @@ py_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":encoded_files_lib",
         ":pygpumetrics",
+        ":pylibjpeg",
         ":pylibjxl",
         ":pynvjpeg",
         "//python:cujpegxl",
         "//tools/corpus:corpus_prep_lib",
         "//tools/corpus:dataset_input_lib",
-        "//tools/corpus:jxl_dir_lib",
         "//tools/metadata:run_document",
         requirement("numpy"),
-        requirement("pillow"),
     ],
 )
 
@@ -192,6 +210,7 @@ py_binary(
 py_test(
     name = "quality_benchmark_test",
     srcs = ["quality_benchmark_test.py"],
+    data = ["//tools/benchmark:rgb_bench"],
     imports = [
         ".",
         "../corpus",
@@ -203,9 +222,26 @@ py_test(
         "no-sanitizers",
     ],
     deps = [
+        ":encoded_files_lib",
+        ":pygpumetrics",
+        ":pylibjxl",
+        ":pynvjpeg",
         ":quality_benchmark_lib",
         "//tools/corpus:corpus_prep_lib",
         requirement("numpy"),
         requirement("pillow"),
+    ],
+)
+
+py_test(
+    name = "encoded_files_test",
+    srcs = ["encoded_files_test.py"],
+    tags = [
+        # The instrumented extension cannot be dlopen'd by an uninstrumented CPython
+        "no-sanitizers",
+    ],
+    deps = [
+        ":encoded_files_lib",
+        "//tools/corpus:corpus_prep_lib",
     ],
 )

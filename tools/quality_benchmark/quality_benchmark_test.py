@@ -8,17 +8,25 @@ The codec encode paths (cujpegxl, nvJPEG) are not driven here.
 
 from __future__ import annotations
 
+import dataclasses
+import io
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
 import numpy as np
+from PIL import Image
 
 import corpus_prep as cp
+import encoded_files
 import pygpumetrics
 import pylibjxl
+import pynvjpeg
 
 import quality_benchmark as qb
+
+RGB_BENCH = pathlib.Path("tools/benchmark/rgb_bench")
 
 
 def _gradient(width: int, height: int) -> np.ndarray:
@@ -52,42 +60,36 @@ class Nv12ToRgbTest(unittest.TestCase):
         self.assertLess(np.mean(np.abs(luma.astype(int) - recon_luma.astype(int))), 1.0)
 
 
-def _jpeg_from_bt709_ycbcr(rgb: np.ndarray) -> bytes:
-    """Emulate nvJPEG: store BT.709 full-range Y'CbCr in a bare JFIF stream."""
-    from io import BytesIO
-
-    from PIL import Image
-
-    pixels = rgb.astype(np.float64)
-    y = np.rint(pixels @ cp.RGB_TO_Y)
-    cb = np.rint(pixels @ cp.RGB_TO_CB + 128.0)
-    cr = np.rint(pixels @ cp.RGB_TO_CR + 128.0)
-    ycbcr = np.clip(np.stack([y, cb, cr], axis=-1), 0, 255).astype(np.uint8)
-    buf = BytesIO()
-    Image.fromarray(ycbcr, mode="YCbCr").save(buf, "JPEG", quality=100, subsampling=0)
-    return buf.getvalue()
-
-
 class DecodeJpegTest(unittest.TestCase):
-    def test_uses_bt709_not_jfif_bt601(self) -> None:
-        from io import BytesIO
+    def test_lossless_signal_reproduces_the_reference(self) -> None:
+        # At quality 100 a block of equal samples passes through JPEG unchanged.
+        rng = np.random.default_rng(0)
 
-        from PIL import Image
+        def blocks(height: int, width: int) -> np.ndarray:
+            values = rng.integers(0, 256, ((height + 7) // 8, (width + 7) // 8), dtype=np.uint8)
+            return values.repeat(8, axis=0).repeat(8, axis=1)[:height, :width]
 
-        rgb = _gradient(64, 64)
-        jpeg = _jpeg_from_bt709_ycbcr(rgb)
+        for width, height in ((256, 128), (259, 45)):
+            chroma = ((height + 1) // 2, (width + 1) // 2)
+            nv12 = cp.nv12_bytes(blocks(height, width), blocks(*chroma), blocks(*chroma))
+            jpeg = pynvjpeg.encode(np.frombuffer(nv12, dtype=np.uint8), width, height, 100)
+            for colour in (cp.Colour(), cp.Colour("bt601", "limited", "left")):
+                with self.subTest(width=width, height=height, colour=colour):
+                    np.testing.assert_array_equal(
+                        qb.decode_jpeg(jpeg, colour),
+                        cp.Nv12Frame(nv12, width, height, colour).rgb())
 
-        recovered = qb.decode_jpeg(jpeg, cp.Colour())
-        self.assertEqual(recovered.shape, rgb.shape)
-        self.assertEqual(recovered.dtype, np.uint8)
+    def test_rejects_other_chroma_subsampling(self) -> None:
+        buffer = io.BytesIO()
+        Image.fromarray(_gradient(64, 64)).save(buffer, "JPEG", subsampling=0)
+        with self.assertRaisesRegex(ValueError, "not 4:2:0"):
+            qb.decode_jpeg(buffer.getvalue(), cp.Colour())
 
-        with Image.open(BytesIO(jpeg)) as handle:
-            jfif_rgb = np.asarray(handle.convert("RGB"), dtype=np.uint8)
-
-        bt709_err = np.mean(np.abs(recovered.astype(int) - rgb.astype(int)))
-        bt601_err = np.mean(np.abs(jfif_rgb.astype(int) - rgb.astype(int)))
-        self.assertLess(bt709_err, 2.0)
-        self.assertGreater(bt601_err, 3.0 * bt709_err)
+    def test_rejects_truncated_files(self) -> None:
+        nv12 = np.frombuffer(cp.rgb_to_nv12(_gradient(64, 64)), dtype=np.uint8)
+        jpeg = pynvjpeg.encode(nv12, 64, 64, 90)
+        with self.assertRaisesRegex(RuntimeError, "corrupt"):
+            qb.decode_jpeg(jpeg[:-100], cp.Colour())
 
 
 class MetricContractTest(unittest.TestCase):
@@ -128,12 +130,18 @@ class MetricContractTest(unittest.TestCase):
 
 
 def _row_dict(
-    image: str, codec: str, param: str, resolution: str | None = "2160p"
+    image: str, codec: str, param: str, resolution: str | None = "2160p", **fields
 ) -> dict:
     row = {
+        "dataset": "images",
         "image": image,
+        "reference": "rgb",
+        "platform": "host",
         "codec": codec,
         "param": param,
+        "effort": 7 if codec == "libjxl" else None,
+        "file": None,
+        "sha256": "0" * 64,
         "coded_bytes": 1_000,
         "bpp": 1.0,
         "ratio": 8.0,
@@ -145,7 +153,7 @@ def _row_dict(
     }
     if resolution is not None:
         row["resolution"] = resolution
-    return row
+    return row | fields
 
 
 class LoadCachedRowsTest(unittest.TestCase):
@@ -164,25 +172,10 @@ class LoadCachedRowsTest(unittest.TestCase):
         cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, self.cfg)
         self.assertEqual(
             set(cache),
-            {("2160p", "a.png", "libjxl", "d=0.5"), ("2160p", "a.png", "nvjpeg", "q=70")},
+            {("2160p", "a.png", "libjxl", "d=0.5", 7), ("2160p", "a.png", "nvjpeg", "q=70", None)},
         )
         self.assertEqual(
-            cache[("2160p", "a.png", "libjxl", "d=0.5")],
-            qb.Row(
-                image="a.png",
-                resolution="2160p",
-                codec="libjxl",
-                param="d=0.5",
-                coded_bytes=1_000,
-                bpp=1.0,
-                ratio=8.0,
-                psnr=40.0,
-                psnr_y=41.0,
-                ms_ssim=0.99,
-                butteraugli=1.0,
-                ssimulacra2=90.0,
-            ),
-        )
+            dataclasses.asdict(cache[("2160p", "a.png", "libjxl", "d=0.5", 7)]), rows[1])
 
     def test_keys_on_resolution(self):
         rows = [
@@ -195,11 +188,23 @@ class LoadCachedRowsTest(unittest.TestCase):
         self.assertEqual(
             set(cache),
             {
-                ("2160p", "a.png", "libjxl", "d=0.5"),
-                ("1080p", "a.png", "libjxl", "d=0.5"),
-                ("1080p", "a.png", "nvjpeg", "q=70"),
+                ("2160p", "a.png", "libjxl", "d=0.5", 7),
+                ("1080p", "a.png", "libjxl", "d=0.5", 7),
+                ("1080p", "a.png", "nvjpeg", "q=70", None),
             },
         )
+
+    def test_distinguishes_efforts_and_references(self):
+        wanted = _row_dict("a.png", "libjxl", "d=0.5")
+        rows = [
+            wanted,
+            _row_dict("a.png", "libjxl", "d=0.5", effort=1),
+            _row_dict("a.png", "libjxl", "d=0.5", reference="original-rgb"),
+            _row_dict("a.png", "nvjpeg", "q=70"),
+        ]
+        cache = qb.load_cached_rows(self.CACHE_PATH, rows, self.sources, self.cfg)
+        [key] = [key for key in qb.cache_keys(self.sources[0], self.cfg) if key[2] == "libjxl"]
+        self.assertEqual(dataclasses.asdict(cache[key]), wanted)
 
     def test_rejects_rows_with_missing_fields(self):
         rows = [
@@ -235,72 +240,118 @@ class LoadCachedRowsTest(unittest.TestCase):
         self.assertIn("2160p a.png nvjpeg q=70", str(ctx.exception))
 
 
-class FileCujpegxlTest(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.tmp = pathlib.Path(self._tmp.name)
-        self.source = cp.PngSource(self.tmp / "a.png", "2160p")
-        self.frame = cp.Nv12Frame(b"", 0, 0, cp.Colour())
-
-    def test_reads_the_file_named_by_image_resolution_and_distance(self):
-        (self.tmp / "a_2160p_d=0.5.jxl").write_bytes(b"half")
-        (self.tmp / "a_2160p_d=1.0.jxl").write_bytes(b"one")
-        read = qb.file_cujpegxl(self.tmp, [self.source], (0.5, 1.0))
-        self.assertEqual(read(self.source, self.frame, 0.5), b"half")
-        self.assertEqual(read(self.source, self.frame, 1.0), b"one")
-
-    def test_names_sequence_frames_by_index(self):
-        source = cp.YuvSource(self.tmp / "seq.yuv", 7, 2, 2, cp.Colour())
-        (self.tmp / "seq_f7_native_d=1.0.jxl").write_bytes(b"seven")
-        read = qb.file_cujpegxl(self.tmp, [source], (1.0,))
-        self.assertEqual(read(source, self.frame, 1.0), b"seven")
-
-    def test_rejects_directory_missing_requested_files(self):
-        (self.tmp / "a_2160p_d=0.5.jxl").write_bytes(b"half")
-        with self.assertRaises(FileNotFoundError) as ctx:
-            qb.file_cujpegxl(self.tmp, [self.source], (0.5, 1.0))
-        self.assertIn("a_2160p_d=1.0.jxl", str(ctx.exception))
-
-
 class BenchImagesTest(unittest.TestCase):
     def test_matches_in_process_scoring_in_frame_order(self):
-        from PIL import Image
-
         tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(tmp_dir.cleanup)
         tmp = pathlib.Path(tmp_dir.name)
-        rung = cp.rung_by_name("720p")
         cfg = qb.BenchConfig(distances=(1.0, 4.0), qualities=(80,))
 
-        # Three frames with one worker exceed the in-flight bound of two images.
-        frames = [tmp / f"frame{i}.png" for i in range(3)]
-        cached: dict[tuple[str, str, str, str], qb.Row] = {}
-        expected: list[qb.Row] = []
-        for index, frame in enumerate(frames):
-            rgb = np.roll(_gradient(cp.FULL_4K_WIDTH, cp.FULL_4K_HEIGHT), 97 * index, axis=1)
-            Image.fromarray(rgb).save(frame)
-            nv12 = cp.rgb_to_nv12(cp.box_downscale(rgb, rung.factor))
-            reference = cp.nv12_to_rgb(nv12, rung.width, rung.height)
-            encoded = []
-            for distance in cfg.distances:
-                jxl = pylibjxl.encode(reference, distance)
-                (tmp / f"{frame.stem}_{rung.name}_d={distance}.jxl").write_bytes(jxl)
-                encoded.append(qb.Encoded("cujpegxl", f"d={distance}", jxl))
-            job = qb.ImageJob(frame.name, rung.name, rung.width, rung.height, cp.Colour(),
-                              reference, encoded)
-            expected.extend(qb.score_image(job, qb.decode_image(job), cfg.device))
-            for codec, param in [("libjxl", "d=1.0"), ("libjxl", "d=4.0"), ("nvjpeg", "q=80")]:
-                row = qb.Row(**_row_dict(frame.name, codec, param, rung.name))
-                cached[(rung.name, frame.name, codec, param)] = row
-                expected.append(row)
+        def encode(frame: cp.Nv12Frame, distance: float) -> bytes:
+            return pylibjxl.encode(frame.rgb(), distance)
 
-        sources = [cp.PngSource(frame, rung.name) for frame in frames]
-        cujpegxl = qb.file_cujpegxl(tmp, sources, cfg.distances)
+        # Three frames with one worker exceed the in-flight bound of two images.
+        sources = []
+        cached: dict[qb.CacheKey, qb.Row] = {}
+        expected: list[qb.Row] = []
+        for index in range(3):
+            path = tmp / f"frame{index}.png"
+            Image.fromarray(np.roll(_gradient(640, 360), 97 * index, axis=1)).save(path)
+            source = cp.PngSource(path, cp.NATIVE)
+            sources.append(source)
+            frame, reference = qb.prepare_frame(source)
+            job = qb.encode_image(source, frame, reference, cfg, encode, encode_references=False)
+            expected.extend(qb.score_image(job, qb.decode_image(job), cfg))
+            for key in qb.cache_keys(source, cfg):
+                resolution, image, codec, param, _ = key
+                cached[key] = qb.Row(**_row_dict(image, codec, param, resolution))
+                expected.append(cached[key])
+
         for jobs in (1, 2):
             with self.subTest(jobs=jobs):
                 self.assertEqual(
-                    qb.bench_images(sources, cfg, cujpegxl, cached, jobs), expected)
+                    qb.bench_images(sources, cfg, encode, cached, None, jobs), expected)
+
+
+class EncodedFilesTest(unittest.TestCase):
+    def setUp(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        self.tmp = pathlib.Path(tmp_dir.name)
+        self.cfg = qb.BenchConfig(distances=(1.0,), qualities=(90,))
+        self.sources = []
+        for index in range(2):
+            path = self.tmp / f"image{index}.png"
+            Image.fromarray(np.roll(_gradient(259, 181), 31 * index, axis=1)).save(path)
+            self.sources.append(cp.PngSource(path, cp.NATIVE))
+        self.saved = self.tmp / "saved"
+
+    def _score(self, sources: list[cp.Source]) -> list[qb.Row]:
+        _, files = encoded_files.read_document(self.saved / encoded_files.DOCUMENT_NAME)
+        return qb.score_files(qb.file_jobs(sources, files), self.cfg, jobs=2)
+
+    def _bench_and_save(self) -> list[qb.Row]:
+        writer = encoded_files.EncodedFileWriter(self.saved)
+        rows = qb.bench_images(self.sources, self.cfg, qb.device_cujpegxl(self.cfg.device), None,
+                               writer, jobs=2)
+        writer.write_document({"tool": "test", "host": rows[0].platform,
+                               "dataset": {"name": None}})
+        return rows
+
+    def test_saved_files_score_as_when_encoded(self):
+        rows = self._bench_and_save()
+        self.assertEqual({row.file for row in rows},
+                         {path.name for path in self.saved.iterdir()}
+                         - {encoded_files.DOCUMENT_NAME})
+        self.assertEqual(self._score(self.sources), rows)
+
+    def test_files_encoded_from_original_rgb_score_against_it(self):
+        [source] = sources = self.sources[:1]
+        original = source.original_rgb()
+        frame = source.load()
+        writer = encoded_files.EncodedFileWriter(self.saved)
+        for frame_format in ("rgb", "original-rgb"):
+            index = writer.add_input(source, frame, frame_format,
+                                     cp.raw_frame(source, frame, frame_format))
+            writer.save(index, "gjxl", {"distance": 0.5, "effort": 3}, ".jxl",
+                        pylibjxl.encode(original, 0.5))
+        writer.write_document({"tool": "test", "host": "other", "dataset": {"name": None}})
+        rows = {row.reference: row for row in self._score(sources)}
+        self.assertEqual({(row.platform, row.codec, row.effort) for row in rows.values()},
+                         {("other", "gjxl", 3)})
+        self.assertGreater(rows["original-rgb"].psnr, rows["rgb"].psnr + 1.0)
+
+    def test_scores_files_saved_by_the_benchmark_program(self):
+        [source] = sources = self.sources[:1]
+        frame, reference = qb.prepare_frame(source)
+        raw = self.tmp / cp.frame_file_name(source, "rgb")
+        raw.write_bytes(reference.tobytes())
+        self.saved.mkdir()
+        for codec in ("libjxl", "gjxl"):
+            subprocess.run([RGB_BENCH, f"--codec={codec}", f"--dims={frame.width}x{frame.height}",
+                            "--distance=1", "--effort=3", f"--save-dir={self.saved}",
+                            f"--output={self.saved / codec}.json", raw], check=True)
+        files = [file for codec in ("libjxl", "gjxl")
+                 for file in encoded_files.read_document(self.saved / f"{codec}.json")[1]]
+        rows = qb.score_files(qb.file_jobs(sources, files), self.cfg, jobs=1)
+        self.assertEqual([(row.codec, row.effort, row.param) for row in rows],
+                         [("libjxl", 3, "d=1.0"), ("gjxl", 3, "d=1.0")])
+        for row in rows:
+            self.assertGreater(row.ssimulacra2, 70.0, row)
+
+    def test_rejects_images_without_files_and_files_without_images(self):
+        self._bench_and_save()
+        extra = cp.PngSource(self.tmp / "extra.png", cp.NATIVE)
+        with self.assertRaisesRegex(ValueError, "no encoded files of: extra_native"):
+            self._score([*self.sources, extra])
+        with self.assertRaisesRegex(ValueError, "image1_native.nv12 is not in the dataset"):
+            self._score(self.sources[:1])
+
+    def test_rejects_files_encoded_from_other_pixels(self):
+        self._bench_and_save()
+        Image.fromarray(_gradient(259, 181)[::-1]).save(self.sources[1].path)
+        with self.assertRaisesRegex(ValueError, "encoded from another image1_native"):
+            self._score(self.sources)
 
 
 def _psnr(a: np.ndarray, b: np.ndarray) -> float:
@@ -323,7 +374,7 @@ class ColourTest(unittest.TestCase):
         for colour in colours:
             with self.subTest(colour=colour):
                 frame = cp.Nv12Frame(data, width, height, colour)
-                decoded = pylibjxl.decode(encode(None, frame, 0.5))
+                decoded = pylibjxl.decode(encode(frame, 0.5))
                 matching = _psnr(decoded, references[colour])
                 for other in colours:
                     if other != colour:
@@ -345,7 +396,8 @@ class SequenceTest(unittest.TestCase):
         sources = cp.yuv_sources([path], width, height, 0, 2, cp.Colour(range="limited"))
         cfg = qb.BenchConfig(distances=(1.0,), qualities=(90,))
 
-        rows = qb.bench_images(sources, cfg, qb.device_cujpegxl(cfg.device), None, jobs=1)
+        rows = qb.bench_images(sources, cfg, qb.device_cujpegxl(cfg.device), None, None,
+                               jobs=1)
 
         self.assertEqual(
             [(r.image, r.resolution, r.codec, r.param) for r in rows],
@@ -355,6 +407,7 @@ class SequenceTest(unittest.TestCase):
                                   ("nvjpeg", "q=90"))])
         for row in rows:
             self.assertGreater(row.psnr, 35.0, row)
+
 
 if __name__ == "__main__":
     unittest.main()

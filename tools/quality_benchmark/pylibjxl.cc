@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include <jxl/color_encoding.h>
 #include <jxl/decode.h>
 #include <jxl/encode.h>
 #include <jxl/thread_parallel_runner.h>
@@ -44,7 +45,7 @@ Planes take_rgb(const RgbImage& image) {
                   static_cast<std::uint32_t>(image.shape(0)), image.data()};
 }
 
-nb::bytes encode_jxl(const RgbImage& rgb, float distance) {
+nb::bytes encode_jxl(const RgbImage& rgb, float distance, std::int32_t effort) {
     const Planes p{take_rgb(rgb)};
     JxlEncoder* enc{JxlEncoderCreate(nullptr)};
     if (enc == nullptr) {
@@ -88,7 +89,10 @@ nb::bytes encode_jxl(const RgbImage& rgb, float distance) {
         throw std::runtime_error("JxlEncoderSetColorEncoding failed");
     }
     JxlEncoderFrameSettings* fs{JxlEncoderFrameSettingsCreate(enc, nullptr)};
-    JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 7);
+    if (JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, effort) !=
+        JXL_ENC_SUCCESS) {
+        throw std::runtime_error("JxlEncoderFrameSettingsSetOption failed");
+    }
     if (JxlEncoderSetFrameDistance(fs, distance) != JXL_ENC_SUCCESS) {
         throw std::runtime_error("JxlEncoderSetFrameDistance failed");
     }
@@ -128,8 +132,8 @@ DecodedImage decode_jxl(const nb::bytes& data) {
         ~DecoderGuard() { JxlDecoderDestroy(d); }
     } guard{dec};
 
-    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) !=
-        JXL_DEC_SUCCESS) {
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING |
+                                           JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
         throw std::runtime_error("JxlDecoderSubscribeEvents failed");
     }
     JxlDecoderSetInput(dec, static_cast<const std::uint8_t*>(data.data()), data.size());
@@ -161,6 +165,13 @@ DecodedImage decode_jxl(const nb::bytes& data) {
                 JXL_DEC_SUCCESS) {
                 throw std::runtime_error("JxlDecoderSetImageOutBuffer failed");
             }
+        } else if (status == JXL_DEC_COLOR_ENCODING) {
+            // Files may declare another colour space, e.g. linear sRGB.
+            JxlColorEncoding srgb;
+            JxlColorEncodingSetToSRGB(&srgb, JXL_FALSE);
+            if (JxlDecoderSetOutputColorProfile(dec, &srgb, nullptr, 0) != JXL_DEC_SUCCESS) {
+                throw std::runtime_error("cannot decode the jxl file to sRGB");
+            }
         } else if (status == JXL_DEC_FULL_IMAGE) {
             // pixels now populated; keep going until SUCCESS
         } else {
@@ -183,7 +194,7 @@ DecodedImage decode_jxl(const nb::bytes& data) {
 
 NB_MODULE(pylibjxl, m) {
     m.doc() = "libjxl encode/decode for the quality benchmark";
-    m.def("encode", &encode_jxl, "rgb"_a, "distance"_a = 1.0f);
+    m.def("encode", &encode_jxl, "rgb"_a, "distance"_a = 1.0f, "effort"_a = 7);
     m.def("decode", &decode_jxl, "data"_a);
     m.def("version", &cujpegxl::tools::libjxl_version);
 }

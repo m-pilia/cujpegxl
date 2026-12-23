@@ -30,6 +30,10 @@ def dataset_metadata(directory: pathlib.Path, paths: list[pathlib.Path]) -> dict
                                                      [str(p) for p in paths]))
 
 
+def resolve_invocation_path(path: pathlib.Path) -> pathlib.Path:
+    return pathlib.Path(pyrunmetadata.resolve_invocation_path(str(path)))
+
+
 def write(document: dict, output: pathlib.Path | None) -> pathlib.Path:
     """Write `document` as write_run_document does; returns the path written."""
     return pathlib.Path(pyrunmetadata.write_run_document(

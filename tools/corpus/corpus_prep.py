@@ -142,7 +142,7 @@ def _chroma_420(plane: np.ndarray) -> np.ndarray:
     return _round_u8(padded.reshape(rows // 2, 2, columns // 2, 2).mean(axis=(1, 3)))
 
 
-def _nv12_bytes(luma: np.ndarray, cb: np.ndarray, cr: np.ndarray) -> bytes:
+def nv12_bytes(luma: np.ndarray, cb: np.ndarray, cr: np.ndarray) -> bytes:
     chroma = np.empty((cb.shape[0], 2 * cb.shape[1]), dtype=np.uint8)
     chroma[:, 0::2] = cb
     chroma[:, 1::2] = cr
@@ -161,7 +161,7 @@ def rgb_to_nv12(rgb: np.ndarray) -> bytes:
     luma = _round_u8(pixels @ RGB_TO_Y)
     cb = _chroma_420(pixels @ RGB_TO_CB + 128.0)
     cr = _chroma_420(pixels @ RGB_TO_CR + 128.0)
-    return _nv12_bytes(luma, cb, cr)
+    return nv12_bytes(luma, cb, cr)
 
 
 def _linear_upsample(plane: np.ndarray, height: int, width: int, siting: str) -> np.ndarray:
@@ -296,10 +296,15 @@ class YuvSource:
             luma = box_downscale(luma[..., np.newaxis], rung_by_name(self.resolution).factor)
             cb, cr = (_halve_chroma(plane, self.colour.siting) for plane in (cb, cr))
         height, width = luma.shape[:2]
-        return Nv12Frame(_nv12_bytes(luma, cb, cr), width, height, self.colour)
+        return Nv12Frame(nv12_bytes(luma, cb, cr), width, height, self.colour)
 
 
 Source = PngSource | YuvSource
+
+# The formats of raw frame files: the 4:2:0 signal, the RGB reconstructed from it
+# and, for PNG images only, the RGB before its conversion to 4:2:0.
+FRAME_SUFFIXES: dict[str, str] = {"nv12": ".nv12", "rgb": ".rgb",
+                                  "original-rgb": "_original.rgb"}
 
 
 def png_sources(data_dir: pathlib.Path, resolution: str) -> list[PngSource]:
@@ -327,8 +332,21 @@ def frame_stem(source: Source) -> str:
     return f"{source.stem}_{source.resolution}"
 
 
+def frame_file_name(source: Source, frame_format: str) -> str:
+    return f"{frame_stem(source)}{FRAME_SUFFIXES[frame_format]}"
+
+
+def raw_frame(source: Source, frame: Nv12Frame, frame_format: str) -> bytes:
+    """The raw file, in one of FRAME_SUFFIXES, of `source`, whose 4:2:0 signal is `frame`."""
+    if frame_format == "nv12":
+        return frame.data
+    if frame_format == "rgb":
+        return frame.rgb().tobytes()
+    return source.original_rgb().tobytes()
+
+
 def write_nv12(source: Source, out_dir: pathlib.Path) -> tuple[pathlib.Path, Nv12Frame]:
     frame = source.load()
-    path = out_dir / f"{frame_stem(source)}.nv12"
+    path = out_dir / frame_file_name(source, "nv12")
     path.write_bytes(frame.data)
     return path, frame
