@@ -1,24 +1,34 @@
 # Copyright (c) 2026 Martino Pilia
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Compare cujpegxl against libjxl and nvJPEG on a quality-benchmark sweep.
+"""Compare codecs on the results of quality benchmark runs.
 
-Reads the JSON written by //tools/quality_benchmark:quality_benchmark with
---output. For cujpegxl vs nvJPEG and cujpegxl vs libjxl, reports:
-  * quality delta at fixed bpp, anchored at every cujpegxl operating point
-  * bpp delta at fixed quality, anchored at every cujpegxl operating point
-and saves, per metric (PSNR, Butteraugli, SSIMulacra2), one bpp-vs-quality plot
-with the mean curve of each codec across images and one scatter plot with all
-per-image samples.
+Reads the run documents written by //tools/quality_benchmark:quality_benchmark.
+Every curve (a codec with its effort, preset, mode and encoding machine) is
+compared with the --anchor curve, cujpegxl by default, on the same images and
+reference. For every metric, reports:
+  * the BD-rate, over the whole quality range and above and below the quality
+    of the anchor at --split; positive means that the codec needs more bits
+    than the anchor
+  * quality delta at fixed bpp, anchored at every operating point of the anchor
+  * bpp delta at fixed quality, anchored at every operating point of the anchor
+In both deltas, positive means that the anchor is better.
 
-Positive delta means cujpegxl is better, negative means worse.
+Saves, per metric, one bpp-vs-quality plot with the mean curve of each codec
+across images and one scatter plot with all per-image samples. The BD-rates,
+with the values of every image, go to a run document
+(tools/metadata/run_metadata.h).
+
+The p-values are corrected for all the tests of the run, so the inputs of one run
+should be those of one experiment. Frames of a raw video sequence count as one
+image.
 """
 
 import argparse
 import bisect
+import itertools
 import json
 from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean, median, stdev
 
@@ -28,53 +38,12 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
 
-METRICS = ("psnr", "butteraugli", "ssimulacra2")
-METRIC_LABELS = {
-    "psnr": "PSNR (dB)",
-    "butteraugli": "Butteraugli (axis inverted: higher = better)",
-    "ssimulacra2": "SSIMulacra2",
-}
-HIGHER_IS_BETTER = {"psnr": True, "butteraugli": False, "ssimulacra2": True}
-METRIC_DECIMALS = {"psnr": 2, "butteraugli": 3, "ssimulacra2": 2}
+import bd_rate  # noqa: E402
+import rd_curves  # noqa: E402
+import run_document  # noqa: E402
+from rd_curves import METRICS  # noqa: E402
 
-CODEC_ORDER = ("cujpegxl", "libjxl", "nvjpeg")
-CODEC_DISPLAY = {"cujpegxl": "cujpegxl", "libjxl": "libjxl", "nvjpeg": "nvJPEG"}
-CODEC_STYLE = {
-    "cujpegxl": {"color": "tab:blue", "marker": "o"},
-    "libjxl": {"color": "tab:orange", "marker": "s"},
-    "nvjpeg": {"color": "tab:green", "marker": "^"},
-}
-
-
-@dataclass(frozen=True)
-class Record:
-    codec: str
-    image: str
-    param: str
-    param_value: float
-    bpp: float
-    metrics: dict
-
-
-def load_records(path):
-    records = []
-    with open(path, encoding="utf-8") as handle:
-        for entry in json.load(handle)["rows"]:
-            records.append(
-                Record(
-                    codec=entry["codec"],
-                    image=entry["image"],
-                    param=entry["param"],
-                    param_value=float(entry["param"].split("=", 1)[1]),
-                    bpp=entry["bpp"],
-                    metrics={m: entry[m] for m in METRICS},
-                )
-            )
-    return records
-
-
-def orient(metric, value):
-    return value if HIGHER_IS_BETTER[metric] else -value
+MARKERS = "os^vDP*X"
 
 
 def merge_sorted_pairs(pairs):
@@ -131,8 +100,12 @@ def win_rate(stats):
     return f"{100 * stats['wins'] / stats['n']:.0f}%"
 
 
+def with_metric(records, metric):
+    return [r for r in records if r.metrics[metric] is not None]
+
+
 def compare_codec_pair(anchor_by_image, other_by_image, metric):
-    """Per cujpegxl anchor point, interpolate the other codec on this image.
+    """Per point of the anchor, interpolate the other codec on this image.
 
     Returns (quality_at_bpp, bpp_at_quality) lists of
     (anchor record, delta or None) tuples.
@@ -140,18 +113,16 @@ def compare_codec_pair(anchor_by_image, other_by_image, metric):
     quality_at_bpp = []
     bpp_at_quality = []
     for image in sorted(anchor_by_image):
-        anchor_records = anchor_by_image[image]
-        other_records = other_by_image.get(image)
-        if not other_records:
-            continue
+        anchor_records = with_metric(anchor_by_image[image], metric)
+        other_records = with_metric(other_by_image[image], metric)
         # Orienting the metric before interpolation keeps a single monotone
         # quality axis for both "higher is better" and "lower is better"
         # metrics, so bpp-at-quality lookups always search increasing quality.
         bpps, qualities = merge_sorted_pairs(
-            (r.bpp, orient(metric, r.metrics[metric])) for r in other_records
+            (r.bpp, METRICS[metric].orient(r.metrics[metric])) for r in other_records
         )
         qualities_sorted, bpps_sorted = merge_sorted_pairs(
-            (orient(metric, r.metrics[metric]), r.bpp) for r in other_records
+            (METRICS[metric].orient(r.metrics[metric]), r.bpp) for r in other_records
         )
         for anchor in anchor_records:
             other_quality = interp(bpps, qualities, anchor.bpp)
@@ -159,10 +130,10 @@ def compare_codec_pair(anchor_by_image, other_by_image, metric):
                 quality_at_bpp.append((anchor, None))
             else:
                 quality_at_bpp.append(
-                    (anchor, orient(metric, anchor.metrics[metric]) - other_quality)
+                    (anchor, METRICS[metric].orient(anchor.metrics[metric]) - other_quality)
                 )
             other_bpp = interp(
-                qualities_sorted, bpps_sorted, orient(metric, anchor.metrics[metric])
+                qualities_sorted, bpps_sorted, METRICS[metric].orient(anchor.metrics[metric])
             )
             if other_bpp is None:
                 bpp_at_quality.append((anchor, None))
@@ -171,11 +142,11 @@ def compare_codec_pair(anchor_by_image, other_by_image, metric):
     return quality_at_bpp, bpp_at_quality
 
 
-def print_comparison(anchor_by_image, other_by_image, metric):
+def print_comparison(anchor_by_image, other_by_image, anchor_label, metric):
     quality_at_bpp, bpp_at_quality = compare_codec_pair(
         anchor_by_image, other_by_image, metric
     )
-    decimals = METRIC_DECIMALS[metric]
+    decimals = METRICS[metric].decimals
     anchor_params = [
         param
         for _, param in sorted({(a.param_value, a.param) for a, _ in quality_at_bpp})
@@ -240,70 +211,105 @@ def print_comparison(anchor_by_image, other_by_image, metric):
         )
 
     print(f"\n--- {metric} ---\n")
-    print("quality at fixed bpp (positive delta = cujpegxl better)")
+    print(f"quality at fixed bpp (positive delta = {anchor_label} better)")
     print_table(
         ["anchor", "bpp", "n", "skip", "win%", "mean", "median", "std", "min", "max"],
         quality_rows,
     )
-    print("\nbpp at fixed quality (positive delta = cujpegxl uses fewer bits)")
+    print(f"\nbpp at fixed quality (positive delta = {anchor_label} uses fewer bits)")
     print_table(
         ["anchor", "bpp", "n", "skip", "win%", "mean", "median", "std", "pct%"],
         bpp_rows,
     )
 
 
-def plot_metric_mean(by_param, metric, num_images, output_dir):
-    fig, ax = plt.subplots(figsize=(8, 5.5), dpi=150)
-    for codec in CODEC_ORDER:
-        params = sorted(
-            by_param[codec].values(), key=lambda records: records[0].param_value
+def print_bd_rates(rates):
+    print("\nBD-rate (positive = needs more bits than the anchor at equal quality)")
+    print("removed: points not better than one of lower rate, of the codec/anchor")
+    print("cover: mean/smallest fraction of the anchor's quality range that is compared")
+    rows = []
+    for rate in rates:
+        summary = rate.summary
+        has_value = summary.n > 0
+        rows.append(
+            [
+                rate.metric,
+                rate.window,
+                str(summary.n),
+                str(summary.missing),
+                fmt(summary.mean, 2, signed=True),
+                f"{fmt(summary.ci_low, 2, signed=True)}..{fmt(summary.ci_high, 2, signed=True)}",
+                fmt(summary.median, 2, signed=True),
+                fmt(summary.min, 2, signed=True),
+                fmt(summary.max, 2, signed=True),
+                fmt(summary.std_log_ratio, 4),
+                f"{rate.removed_points}/{rate.anchor_removed_points}",
+                f"{summary.mean_coverage:.0%}/{summary.min_coverage:.0%}" if has_value else "-",
+                "-" if rate.p_value is None else f"{rate.p_value:.2g}",
+                "-" if rate.adjusted_p_value is None else f"{rate.adjusted_p_value:.2g}",
+            ]
         )
+    print_table(
+        ["metric", "range", "n", "none", "mean%", f"{bd_rate.CONFIDENCE:.0%} CI", "median%",
+         "min%", "max%", "std(ln)", "removed", "cover", "p", "p(Holm)"],
+        rows,
+    )
+
+
+def group_by_param(records):
+    by_param = defaultdict(list)
+    for record in records:
+        by_param[record.param].append(record)
+    return sorted(by_param.values(), key=lambda params: params[0].param_value)
+
+
+def curve_styles(curves):
+    colors = plt.get_cmap("tab10").colors
+    return {
+        label: {"color": color, "marker": marker}
+        for label, color, marker in zip(
+            curves, itertools.cycle(colors), itertools.cycle(MARKERS)
+        )
+    }
+
+
+def plot_metric_mean(curves, metric, num_images, output_dir, suffix):
+    fig, ax = plt.subplots(figsize=(8, 5.5), dpi=150)
+    for label, style in curve_styles(curves).items():
+        params = group_by_param(with_metric(curves[label], metric))
         bpps = [fmean(r.bpp for r in records) for records in params]
         qualities = [fmean(r.metrics[metric] for r in records) for records in params]
         stds = [
             stdev(r.metrics[metric] for r in records) if len(records) >= 2 else 0.0
             for records in params
         ]
-        style = CODEC_STYLE[codec]
-        ax.errorbar(
-            bpps,
-            qualities,
-            yerr=stds,
-            marker=style["marker"],
-            color=style["color"],
-            label=CODEC_DISPLAY[codec],
-            capsize=3,
-        )
-    finish_metric_plot(
-        fig, ax, metric, f"Mean over {num_images} images", output_dir, ""
-    )
+        ax.errorbar(bpps, qualities, yerr=stds, label=label, capsize=3, **style)
+    finish_metric_plot(fig, ax, metric, f"Mean over {num_images} images", output_dir, suffix)
 
 
-def plot_metric_samples(by_param, metric, num_images, output_dir):
+def plot_metric_samples(curves, metric, num_images, output_dir, suffix):
     fig, ax = plt.subplots(figsize=(8, 5.5), dpi=150)
-    for codec in CODEC_ORDER:
-        records = [r for params in by_param[codec].values() for r in params]
-        style = CODEC_STYLE[codec]
+    for label, style in curve_styles(curves).items():
+        records = with_metric(curves[label], metric)
         ax.scatter(
             [r.bpp for r in records],
             [r.metrics[metric] for r in records],
-            marker=style["marker"],
-            color=style["color"],
             s=25,
             alpha=0.5,
             edgecolors="none",
-            label=CODEC_DISPLAY[codec],
+            label=label,
+            **style,
         )
     finish_metric_plot(
-        fig, ax, metric, f"Samples over {num_images} images", output_dir, "_scatter"
+        fig, ax, metric, f"Samples over {num_images} images", output_dir, f"{suffix}_scatter"
     )
 
 
 def finish_metric_plot(fig, ax, metric, title, output_dir, suffix):
-    if not HIGHER_IS_BETTER[metric]:
+    if not METRICS[metric].higher_is_better:
         ax.invert_yaxis()
     ax.set_xlabel("bits per pixel (bpp)")
-    ax.set_ylabel(METRIC_LABELS[metric])
+    ax.set_ylabel(METRICS[metric].label)
     ax.grid(True, alpha=0.3)
     ax.set_title(title)
     ax.legend()
@@ -314,50 +320,129 @@ def finish_metric_plot(fig, ax, metric, title, output_dir, suffix):
     print(f"saved {output_path}")
 
 
-def print_dataset_overview(records, by_param):
-    images = {r.image for r in records}
-    print(f"dataset: {len(records)} records, {len(images)} images")
-    for codec in CODEC_ORDER:
-        param_means = sorted(
-            (
-                fmean(r.bpp for r in records)
-                for records in by_param[codec].values()
-            ),
-        )
+def print_dataset_overview(group, curves):
+    records = [record for curve in curves.values() for record in curve]
+    print(f"dataset {group}: {len(records)} records, {len({r.unit for r in records})} images")
+    width = max(map(len, curves))
+    for label, curve in curves.items():
+        param_means = [fmean(r.bpp for r in params) for params in group_by_param(curve)]
         print(
-            f"  {CODEC_DISPLAY[codec]:8s} {len(by_param[codec]):2d} params, "
-            f"mean bpp range {param_means[0]:.3f} - {param_means[-1]:.3f}"
+            f"  {label:{width}s} {len(param_means):2d} params, "
+            f"mean bpp range {min(param_means):.3f} - {max(param_means):.3f}"
         )
+
+
+def print_group(curves, anchor_label, rates_by_curve):
+    anchor_by_image = rd_curves.by_unit(curves[anchor_label])
+    for label, rates in rates_by_curve.items():
+        print("\n" + "=" * 78)
+        print(f"{anchor_label} vs {label}".center(78))
+        print("=" * 78)
+        print_bd_rates(rates)
+        for metric in METRICS:
+            print_comparison(
+                anchor_by_image, rd_curves.by_unit(curves[label]), anchor_label, metric
+            )
+
+
+def plot_group(curves, output_dir, suffix):
+    num_images = len({r.unit for records in curves.values() for r in records})
+    for metric in METRICS:
+        plot_metric_mean(curves, metric, num_images, output_dir, suffix)
+        plot_metric_samples(curves, metric, num_images, output_dir, suffix)
+
+
+def group_curves(records, labels, anchor_label):
+    """The records by group and curve label, the anchor first."""
+    groups = defaultdict(lambda: defaultdict(list))
+    for record in records:
+        groups[record.group][labels[record.curve]].append(record)
+    for group, curves in groups.items():
+        if anchor_label not in curves:
+            raise ValueError(
+                f"{group} has no curve {anchor_label}; it has: {', '.join(sorted(curves))}"
+            )
+    return {
+        group: dict(sorted(curves.items(), key=lambda item: (item[0] != anchor_label, item[0])))
+        for group, curves in groups.items()
+    }
+
+
+def write_bd_rates(rates, paths, anchor_label, split_param, output):
+    metadata = run_document.run_metadata("result_analysis")
+    metadata["inputs"] = [
+        {**manifest, "metadata": json.loads(path.read_text())["metadata"]}
+        for manifest, path in zip(run_document.file_manifest(paths), paths, strict=True)
+    ]
+    metadata["analysis"] = {
+        "anchor": anchor_label,
+        "split": split_param,
+        "min_points": bd_rate.MIN_POINTS,
+        "min_coverage": bd_rate.MIN_COVERAGE,
+        "confidence": bd_rate.CONFIDENCE,
+        "bootstrap_resamples": bd_rate.BOOTSTRAP_RESAMPLES,
+        "bootstrap_seed": bd_rate.BOOTSTRAP_SEED,
+    }
+    run_document.write({"metadata": metadata, "rows": [r.to_json() for r in rates]}, output)
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, default=Path.cwd())
+    parser.add_argument("--input", type=Path, nargs="+", default=[], metavar="RUN_DOCUMENT")
+    parser.add_argument(
+        "--variant",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("NAME", "RUN_DOCUMENT"),
+        help="An input whose curves get NAME in their label, to tell apart builds or "
+        "settings that the rows do not record.",
+    )
+    parser.add_argument(
+        "--anchor", default="cujpegxl", help="Label of the anchor curve (default: cujpegxl)."
+    )
+    parser.add_argument(
+        "--split",
+        default="d=1.6",
+        metavar="PARAM",
+        help="Setting of the anchor at whose quality the range is split (default: d=1.6).",
+    )
+    parser.add_argument("--output-dir", type=Path, default=Path.cwd(), help="For the plots.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Run document of the BD-rates (default: result_analysis-<UTC time>.json).",
+    )
     args = parser.parse_args()
+    documents = [(None, path) for path in args.input]
+    documents += [(name, Path(path)) for name, path in args.variant]
+    if not documents:
+        parser.error("no --input or --variant given")
 
-    records = load_records(args.input)
-    images = {r.image for r in records}
-    by_image = {codec: defaultdict(list) for codec in CODEC_ORDER}
-    by_param = {codec: defaultdict(list) for codec in CODEC_ORDER}
-    for record in records:
-        by_image[record.codec][record.image].append(record)
-        by_param[record.codec][record.param].append(record)
-
-    print_dataset_overview(records, by_param)
-    for other_codec in ("nvjpeg", "libjxl"):
-        print("\n" + "=" * 78)
-        print(f"cujpegxl vs {CODEC_DISPLAY[other_codec]}".center(78))
-        print("=" * 78)
-        for metric in METRICS:
-            print_comparison(by_image["cujpegxl"], by_image[other_codec], metric)
+    records = rd_curves.load_records(documents)
+    labels = rd_curves.curve_labels(records)
+    groups = group_curves(records, labels, args.anchor)
+    rates = {
+        group: {
+            label: rd_curves.bd_rates(curve, curves[args.anchor], labels, args.split)
+            for label, curve in curves.items()
+            if label != args.anchor
+        }
+        for group, curves in groups.items()
+    }
+    all_rates = [r for by_curve in rates.values() for curve in by_curve.values() for r in curve]
+    rd_curves.adjust_p_values(all_rates)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    for metric in METRICS:
-        plot_metric_mean(by_param, metric, len(images), args.output_dir)
-        plot_metric_samples(by_param, metric, len(images), args.output_dir)
+    for group, curves in groups.items():
+        print_dataset_overview(group, curves)
+        print_group(curves, args.anchor, rates[group])
+        suffix = "" if len(groups) == 1 else f"_{str(group).replace(' ', '_')}"
+        plot_group(curves, args.output_dir, suffix)
+    write_bd_rates(all_rates, [path for _, path in documents], args.anchor, args.split, args.output)
 
 
 if __name__ == "__main__":

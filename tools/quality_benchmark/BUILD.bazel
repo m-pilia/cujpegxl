@@ -247,10 +247,50 @@ py_binary(
     deps = [":quality_benchmark_lib"],
 )
 
+py_library(
+    name = "bd_rate",
+    srcs = ["bd_rate.py"],
+    imports = ["."],
+    deps = [
+        requirement("numpy"),
+        requirement("scipy"),
+    ],
+)
+
+py_test(
+    name = "bd_rate_test",
+    size = "small",
+    srcs = ["bd_rate_test.py"],
+    deps = [":bd_rate"],
+)
+
+py_library(
+    name = "rd_curves",
+    srcs = ["rd_curves.py"],
+    imports = ["."],
+    deps = [":bd_rate"],
+)
+
+py_test(
+    name = "rd_curves_test",
+    size = "small",
+    srcs = ["rd_curves_test.py"],
+    deps = [
+        ":bd_rate",
+        ":rd_curves",
+        "//tools/corpus:corpus_prep_lib",
+    ],
+)
+
 py_binary(
     name = "result_analysis",
     srcs = ["result_analysis.py"],
-    deps = [requirement("matplotlib")],
+    deps = [
+        ":bd_rate",
+        ":rd_curves",
+        "//tools/metadata:run_document",
+        requirement("matplotlib"),
+    ],
 )
 
 py_test(
