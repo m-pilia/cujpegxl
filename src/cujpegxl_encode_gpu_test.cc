@@ -10,11 +10,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -128,7 +131,7 @@ cujpegxl_input input_of(cujpegxl_format format, const DeviceImage& image) {
     return input;
 }
 
-HostImage sawtooth_nv12(std::uint32_t width, std::uint32_t height) {
+HostImage sawtooth_nv12(std::uint32_t width, std::uint32_t height, std::size_t phase = 0) {
     HostImage image{CUJPEGXL_FORMAT_NV12, width, height};
     for (std::size_t p{0}; p < 2; ++p) {
         const std::size_t row{image.row_bytes(p)};
@@ -136,7 +139,7 @@ HostImage sawtooth_nv12(std::uint32_t width, std::uint32_t height) {
             const std::size_t x{i % row};
             const std::size_t y{i / row};
             image.planes[p][i] =
-                static_cast<std::uint8_t>((p == 0 ? x * 3 + y * 5 : x * 7 + y * 11) & 0xFF);
+                static_cast<std::uint8_t>((p == 0 ? x * 3 + y * 5 + phase : x * 7 + y * 11) & 0xFF);
         }
     }
     return image;
@@ -833,6 +836,147 @@ TEST(CujpegxlEncodeGpu, PipelinesFramesInOrder) {
         EXPECT_EQ(decoded.ys, config.height);
     }
 }
+
+TEST(CujpegxlEncodeGpu, FailedSubmitAddsNoFrame) {
+    const cujpegxl_config config{512, 512, 1.0f};
+    DeviceImage nv12{};
+    ASSERT_TRUE(upload(sawtooth_nv12(config.width, config.height), nv12));
+    const cujpegxl_input input{input_of(CUJPEGXL_FORMAT_NV12, nv12)};
+    int max_pitch{0};
+    ASSERT_EQ(cudaDeviceGetAttribute(&max_pitch, cudaDevAttrMaxPitch, 0), cudaSuccess);
+    // Not texture-aligned, so that the encoder copies the plane, which CUDA
+    // rejects at this pitch before any device work.
+    cujpegxl_input uncopyable{input};
+    uncopyable.pitches[0] = static_cast<std::size_t>(max_pitch) + 2;
+
+    std::size_t bound{0};
+    ASSERT_EQ(cujpegxl_max_output_size(&config, &bound), CUJPEGXL_OK);
+    std::vector<std::vector<std::uint8_t>> buffers(3, std::vector<std::uint8_t>(bound, 0));
+    std::vector<cujpegxl_output> outputs{};
+    for (std::vector<std::uint8_t>& b : buffers) {
+        outputs.push_back(cujpegxl_output{b.data(), 0, b.size()});
+    }
+    cujpegxl_encoder* encoder{nullptr};
+    ASSERT_EQ(cujpegxl_encoder_create(&config, 0, 2, &encoder), CUJPEGXL_OK);
+    ASSERT_EQ(cujpegxl_encoder_submit(encoder, &input, &outputs[0]), CUJPEGXL_OK);
+    EXPECT_EQ(cujpegxl_encoder_submit(encoder, &uncopyable, &outputs[1]), CUJPEGXL_INTERNAL_ERROR);
+    // Clears the error, which would otherwise fail this thread's next submit.
+    cudaGetLastError();
+    ASSERT_EQ(cujpegxl_encoder_submit(encoder, &input, &outputs[2]), CUJPEGXL_OK);
+    cujpegxl_output* received{nullptr};
+    EXPECT_EQ(cujpegxl_encoder_receive(encoder, &received), CUJPEGXL_OK);
+    EXPECT_EQ(received, &outputs[0]);
+    EXPECT_EQ(cujpegxl_encoder_receive(encoder, &received), CUJPEGXL_OK);
+    EXPECT_EQ(received, &outputs[2]);
+    EXPECT_EQ(cujpegxl_encoder_receive(encoder, &received), CUJPEGXL_PIPELINE_EMPTY);
+    cujpegxl_encoder_destroy(encoder);
+
+    EXPECT_GT(outputs[0].size, 0u);
+    EXPECT_EQ(outputs[2].size, outputs[0].size);
+    EXPECT_EQ(buffers[2], buffers[0]);
+}
+
+// A growing number of frames that another thread can wait for.
+class FrameCount {
+public:
+    void advance_to(std::size_t count) {
+        {
+            const std::lock_guard<std::mutex> lock{mutex_};
+            count_ = count;
+        }
+        advanced_.notify_one();
+    }
+
+    void wait_for(std::size_t count) {
+        std::unique_lock<std::mutex> lock{mutex_};
+        advanced_.wait(lock, [&] { return count_ >= count; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable advanced_;
+    std::size_t count_{0};
+};
+
+class PipelinesOnTwoThreads : public testing::TestWithParam<std::uint32_t> {};
+
+// Each thread waits for the other only after it finds the pipeline full or
+// empty. The frame sizes and the pauses before the submits vary, so that older
+// frames complete at any point of a submit.
+TEST_P(PipelinesOnTwoThreads, LikeSerialEncoding) {
+    constexpr std::size_t FRAMES{64};
+    const std::uint32_t depth{GetParam()};
+    std::vector<DeviceImage> images(FRAMES);
+    std::vector<cujpegxl_config> configs{};
+    std::vector<cujpegxl_input> inputs{};
+    std::vector<std::vector<std::uint8_t>> expected{};
+    std::vector<std::vector<std::uint8_t>> files{};
+    std::vector<cujpegxl_output> outputs{};
+    for (std::size_t i{0}; i < FRAMES; ++i) {
+        const std::uint32_t side{i % 3 == 0 ? 1024u : 264u};
+        configs.push_back(cujpegxl_config{side, side, 1.0f + static_cast<float>(i % 4)});
+        ASSERT_TRUE(upload(sawtooth_nv12(side, side, i), images[i]));
+        inputs.push_back(input_of(CUJPEGXL_FORMAT_NV12, images[i]));
+        expected.push_back(encode(configs[i], inputs[i]));
+        ASSERT_FALSE(expected[i].empty());
+        files.emplace_back(expected[i].size(), 0);
+        outputs.push_back(cujpegxl_output{files[i].data(), 0, files[i].size()});
+    }
+    ASSERT_EQ(std::set(expected.begin(), expected.end()).size(), FRAMES)
+        << "a mix-up of equal files would not show";
+
+    cujpegxl_encoder* encoder{nullptr};
+    ASSERT_EQ(cujpegxl_encoder_create(&configs[0], 0, depth, &encoder), CUJPEGXL_OK);
+    // A thread that stops early completes its count, so that the other one does
+    // not wait forever.
+    FrameCount submitted{};
+    FrameCount received{};
+    std::thread submitter{[&] {
+        for (std::size_t i{0}; i < FRAMES; ++i) {
+            std::this_thread::sleep_for(std::chrono::microseconds{250 * (i % 8)});
+            EXPECT_EQ(cujpegxl_encoder_configure(encoder, &configs[i]), CUJPEGXL_OK);
+            cujpegxl_status status{cujpegxl_encoder_submit(encoder, &inputs[i], &outputs[i])};
+            if (status == CUJPEGXL_PIPELINE_FULL) {
+                received.wait_for(i + 1 - depth);
+                status = cujpegxl_encoder_submit(encoder, &inputs[i], &outputs[i]);
+            }
+            EXPECT_EQ(status, CUJPEGXL_OK) << "frame " << i;
+            if (status != CUJPEGXL_OK) {
+                break;
+            }
+            submitted.advance_to(i + 1);
+        }
+        submitted.advance_to(FRAMES);
+    }};
+    std::vector<cujpegxl_output*> received_outputs{};
+    for (std::size_t i{0}; i < FRAMES; ++i) {
+        cujpegxl_output* output{nullptr};
+        cujpegxl_status status{cujpegxl_encoder_receive(encoder, &output)};
+        if (status == CUJPEGXL_PIPELINE_EMPTY) {
+            submitted.wait_for(i + 1);
+            status = cujpegxl_encoder_receive(encoder, &output);
+        }
+        EXPECT_EQ(status, CUJPEGXL_OK) << "frame " << i;
+        if (status != CUJPEGXL_OK) {
+            break;
+        }
+        received_outputs.push_back(output);
+        received.advance_to(i + 1);
+    }
+    received.advance_to(FRAMES);
+    submitter.join();
+    cujpegxl_encoder_destroy(encoder);
+
+    ASSERT_EQ(received_outputs.size(), FRAMES);
+    for (std::size_t i{0}; i < FRAMES; ++i) {
+        EXPECT_EQ(received_outputs[i], &outputs[i]) << "frame " << i;
+        EXPECT_EQ(outputs[i].size, expected[i].size()) << "frame " << i;
+        EXPECT_TRUE(files[i] == expected[i]) << "frame " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Depths, PipelinesOnTwoThreads, testing::Values(1u, 2u, 3u),
+                         testing::PrintToStringParamName());
 
 }  // namespace
 }  // namespace cujpegxl

@@ -129,8 +129,15 @@ cujpegxl_status cujpegxl_max_output_size(const cujpegxl_config* config, size_t* 
  * flight, submitted and not yet received: the device work of a frame runs while
  * the host entropy-codes the frames submitted before it. Each frame in flight
  * holds its own device and pinned host memory. The output does not depend on
- * the depth. An encoder is not thread-safe. CUJPEGXL_UNSUPPORTED_DEVICE if the
- * library was not built for an architecture that can run on the device. */
+ * the depth. CUJPEGXL_UNSUPPORTED_DEVICE if the library was not built for an
+ * architecture that can run on the device.
+ *
+ * One thread may call `cujpegxl_encoder_submit` and `cujpegxl_encoder_configure`
+ * while another calls `cujpegxl_encoder_receive`. Any other calls on the same
+ * encoder must not overlap: neither two submit or configure calls, nor two
+ * receive calls, nor `cujpegxl_encoder_destroy` and any other call. A submit
+ * that overlaps a receive may take the place of the frame being received, whose
+ * `output` stays in use until that receive returns. */
 cujpegxl_status cujpegxl_encoder_create(const cujpegxl_config* config, int32_t device_ordinal,
                                         uint32_t pipeline_depth, cujpegxl_encoder** out_encoder);
 

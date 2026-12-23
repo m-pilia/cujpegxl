@@ -20,13 +20,20 @@
 struct cujpegxl_encoder {
     cujpegxl_config config;
     cujpegxl::FrameEncoder frame_encoder;
-    // The outputs of the frames in flight, in a ring of pipeline_depth entries
-    // from the oldest frame's at `oldest_output`.
+    // The outputs of the frames in flight, in a ring of pipeline_depth entries.
+    // Submit writes a frame's entry before the frame is in flight and receive
+    // reads it before the frame leaves, so `frame_encoder` orders the accesses
+    // of a submitting and a receiving thread. Each position belongs to one side.
     std::vector<cujpegxl_output*> outputs;
-    std::size_t oldest_output;
+    std::size_t submit_position;
+    std::size_t receive_position;
 };
 
 namespace {
+
+std::size_t next_position(const cujpegxl_encoder& encoder, std::size_t position) {
+    return (position + 1) % encoder.outputs.size();
+}
 
 // Rejects configs the device pipeline cannot encode. Frames of at most one AC
 // group (empty ones included) are resolution errors; a non-positive distance is
@@ -192,7 +199,7 @@ cujpegxl_status cujpegxl_encoder_create(const cujpegxl_config* config, int32_t d
         *config,
         cujpegxl::FrameEncoder{device_ordinal, device.arch, cujpegxl::default_worker_threads(),
                                pipeline_depth},
-        std::vector<cujpegxl_output*>(pipeline_depth, nullptr), 0}};
+        std::vector<cujpegxl_output*>(pipeline_depth, nullptr), 0, 0}};
     if (encoder == nullptr) {
         return CUJPEGXL_INTERNAL_ERROR;
     }
@@ -228,16 +235,16 @@ cujpegxl_status cujpegxl_encoder_submit(cujpegxl_encoder* encoder, const cujpegx
         return CUJPEGXL_INVALID_ARGUMENT;
     }
     cujpegxl::FrameEncoder& frame_encoder{encoder->frame_encoder};
-    const std::size_t in_flight{frame_encoder.in_flight()};
-    if (in_flight == frame_encoder.pipeline_depth()) {
+    if (frame_encoder.in_flight() == frame_encoder.pipeline_depth()) {
         return CUJPEGXL_PIPELINE_FULL;
     }
+    encoder->outputs[encoder->submit_position] = output;
     const cujpegxl::CallerContextGuard context_guard{};
     if (!frame_encoder.submit(*image, input->stream, input->consumed_event, config.distance,
                               output->data, output->capacity)) {
         return CUJPEGXL_INTERNAL_ERROR;
     }
-    encoder->outputs[(encoder->oldest_output + in_flight) % encoder->outputs.size()] = output;
+    encoder->submit_position = next_position(*encoder, encoder->submit_position);
     return CUJPEGXL_OK;
 }
 
@@ -248,9 +255,9 @@ cujpegxl_status cujpegxl_encoder_receive(cujpegxl_encoder* encoder, cujpegxl_out
     if (encoder->frame_encoder.in_flight() == 0) {
         return CUJPEGXL_PIPELINE_EMPTY;
     }
+    cujpegxl_output* const output{encoder->outputs[encoder->receive_position]};
+    encoder->receive_position = next_position(*encoder, encoder->receive_position);
     const cujpegxl::EncodeResult result{encoder->frame_encoder.receive()};
-    cujpegxl_output* const output{encoder->outputs[encoder->oldest_output]};
-    encoder->oldest_output = (encoder->oldest_output + 1) % encoder->outputs.size();
     *out_output = output;
     switch (result.status) {
         case cujpegxl::EncodeStatus::OK:

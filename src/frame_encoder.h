@@ -44,7 +44,8 @@ std::size_t max_encoded_size(std::size_t width, std::size_t height);
 // `pipeline_depth` frames are in flight (submitted and not yet received), each
 // in its own slot of device scratch, pinned staging buffers, streams and
 // events, so that the device work of a frame runs while the host codes the
-// frames before it. submit() and receive() must not be called concurrently.
+// frames before it. One thread may call submit() while another calls receive();
+// neither may be called concurrently with itself.
 class FrameEncoder {
 public:
     // Frames are encoded on `device_ordinal`, whose running code image is tuned

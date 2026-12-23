@@ -447,8 +447,8 @@ std::size_t max_encoded_size(std::size_t width, std::size_t height) {
            TOC_ENTRY_BOUND * num_sections;
 }
 
-// Frame k uses slot k % depth. The caller thread enqueues a frame's device work
-// in submit(); the copy thread enqueues each frame's AC token copies, in order,
+// Frame k uses slot k % depth. submit() enqueues a frame's device work on the
+// calling thread; the copy thread enqueues each frame's AC token copies, in order,
 // as soon as its token layout lands, so that they do not wait for the host
 // stage of the frames before it; the driver thread runs each frame's host stage
 // in order, on the worker pool as its thread 0.
@@ -509,9 +509,9 @@ struct FrameEncoder::State {
     std::vector<std::size_t> ac_offsets;
     std::vector<std::uint32_t> section_sizes;
 
-    // Frame counts since construction; submitted and received change only on
-    // the caller thread, copied only on the copy thread, completed only on the
-    // driver thread.
+    // Frame counts since construction; submitted changes only in submit(),
+    // received only in receive(), copied only on the copy thread, completed only
+    // on the driver thread.
     std::mutex mutex;
     std::condition_variable submitted_cv;
     std::condition_variable copied_cv;
