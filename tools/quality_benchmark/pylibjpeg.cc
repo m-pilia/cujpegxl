@@ -3,7 +3,6 @@
 
 // Python.h must precede the standard headers.
 #include <nanobind/nanobind.h>
-#include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/string.h>
 
@@ -21,6 +20,8 @@
 // Needs the declarations of <cstdio>.
 #include <jpeglib.h>
 
+#include "tools/quality_benchmark/plane_array.h"
+
 #define STRINGIFY(value) #value
 #define EXPAND_AND_STRINGIFY(value) STRINGIFY(value)
 
@@ -29,15 +30,10 @@ using namespace nb::literals;
 
 namespace {
 
+using cujpegxl::tools::Plane;
+using cujpegxl::tools::PlaneArray;
+
 constexpr std::size_t COMPONENTS{3};
-
-using PlaneArray = nb::ndarray<nb::numpy, std::uint8_t, nb::shape<-1, -1>>;
-
-struct Plane {
-    std::size_t width{0};
-    std::size_t height{0};
-    std::vector<std::uint8_t> samples;
-};
 
 struct ErrorHandler {
     jpeg_error_mgr manager;
@@ -147,16 +143,6 @@ std::array<Plane, COMPONENTS> decode_planes(const std::uint8_t* jpeg, std::size_
         throw std::runtime_error("libjpeg-turbo: corrupt JPEG data");
     }
     return planes;
-}
-
-PlaneArray to_array(Plane&& plane) {
-    auto samples{std::make_unique<std::vector<std::uint8_t>>(std::move(plane.samples))};
-    std::uint8_t* const data{samples->data()};
-    const nb::capsule owner{samples.get(), [](void* owned) noexcept {
-                                delete static_cast<std::vector<std::uint8_t>*>(owned);
-                            }};
-    samples.release();
-    return PlaneArray{data, {plane.height, plane.width}, owner};
 }
 
 std::array<PlaneArray, COMPONENTS> decode_420(const nb::bytes& jpeg) {

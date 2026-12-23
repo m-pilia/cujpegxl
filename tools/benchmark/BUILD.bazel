@@ -32,12 +32,18 @@ cc_test(
 )
 
 cc_library(
+    name = "bitstream",
+    hdrs = ["bitstream.h"],
+)
+
+cc_library(
     name = "bench_run",
     srcs = ["bench_run.cc"],
     hdrs = ["bench_run.h"],
     deps = [
         ":bench_options",
         ":benchmark_stats",
+        ":bitstream",
         "//tools/metadata:run_metadata",
         "@nlohmann_json//:json",
     ],
@@ -56,11 +62,51 @@ cc_test(
 )
 
 cc_library(
+    name = "check_cuda",
+    hdrs = ["check_cuda.h"],
+    deps = ["@cuda//:cuda_runtime_static"],
+)
+
+cc_library(
+    name = "check_nvjpeg2000",
+    hdrs = ["check_nvjpeg2000.h"],
+    deps = ["//third_party/nvjpeg2000"],
+)
+
+cc_library(
+    name = "device_planar_yuv",
+    srcs = ["device_planar_yuv.cc"],
+    hdrs = ["device_planar_yuv.h"],
+    deps = [
+        ":check_cuda",
+        "//src:input_format",
+        "@cuda//:cuda_runtime_static",
+    ],
+)
+
+cc_library(
+    name = "nvjpeg2000_encoder",
+    srcs = ["nvjpeg2000_encoder.cc"],
+    hdrs = ["nvjpeg2000_encoder.h"],
+    deps = [
+        ":bitstream",
+        ":check_cuda",
+        ":check_nvjpeg2000",
+        ":device_planar_yuv",
+        "//src:input_format",
+        "//third_party/nvjpeg2000",
+        "@cuda//:cuda_runtime_static",
+    ],
+)
+
+cc_library(
     name = "nvjpeg_encoder",
     srcs = ["nvjpeg_encoder.cc"],
     hdrs = ["nvjpeg_encoder.h"],
     deps = [
-        "//src:input_format",
+        ":bitstream",
+        ":check_cuda",
+        ":device_planar_yuv",
         "@cuda//:cuda_runtime_static",
     ] + select({
         "//platforms:is_jetson_jp62": ["@cuda//:nvjpeg_static"],
@@ -76,6 +122,9 @@ cc_binary(
     deps = [
         ":bench_options",
         ":bench_run",
+        ":check_cuda",
+        ":device_planar_yuv",
+        ":nvjpeg2000_encoder",
         ":nvjpeg_encoder",
         "//src:device_support",
         "//src:frame_encoder",

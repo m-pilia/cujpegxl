@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "nvjpeg_encoder.h"
+#include "tools/benchmark/nvjpeg_encoder.h"
 
 #include <cstddef>
 #include <stdexcept>
@@ -9,17 +9,10 @@
 
 #include <cuda_runtime.h>
 
-#include "src/input_format.h"
+#include "tools/benchmark/check_cuda.h"
 
 namespace cujpegxl::tools {
 namespace {
-
-void check_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("cuda ") + what +
-                                 " failed: " + cudaGetErrorString(err));
-    }
-}
 
 void check_nvjpeg(nvjpegStatus_t s, const char* what) {
     if (s != NVJPEG_STATUS_SUCCESS) {
@@ -28,58 +21,10 @@ void check_nvjpeg(nvjpegStatus_t s, const char* what) {
     }
 }
 
-std::uint8_t* upload(const std::uint8_t* host, std::size_t bytes) {
-    void* device{nullptr};
-    check_cuda(cudaMalloc(&device, bytes), "cudaMalloc");
-    if (cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(device);
-        throw std::runtime_error("cuda cudaMemcpy failed");
-    }
-    return static_cast<std::uint8_t*>(device);
-}
-
 }  // namespace
 
-std::size_t DevicePlanarYuv::nv12_bytes(std::uint32_t width, std::uint32_t height) {
-    return static_cast<std::size_t>(width) * height +
-           row_bytes(CHROMA_420_PLANE, width) * plane_rows(CHROMA_420_PLANE, height);
-}
-
-DevicePlanarYuv::DevicePlanarYuv(const std::uint8_t* nv12, std::uint32_t width,
-                                 std::uint32_t height)
-    : width_{width}, height_{height} {
-    const std::size_t luma_bytes{static_cast<std::size_t>(width) * height};
-    const std::size_t chroma_w{row_bytes(CHROMA_420_PLANE, width) / 2};
-    const std::size_t chroma_bytes{chroma_w * plane_rows(CHROMA_420_PLANE, height)};
-    std::vector<std::uint8_t> cb(chroma_bytes);
-    std::vector<std::uint8_t> cr(chroma_bytes);
-    const std::uint8_t* uv{nv12 + luma_bytes};
-    for (std::size_t i{0}; i < chroma_bytes; ++i) {
-        cb[i] = uv[2 * i];
-        cr[i] = uv[2 * i + 1];
-    }
-    try {
-        image_.channel[0] = upload(nv12, luma_bytes);
-        image_.channel[1] = upload(cb.data(), chroma_bytes);
-        image_.channel[2] = upload(cr.data(), chroma_bytes);
-    } catch (...) {
-        for (unsigned char* plane : image_.channel) {
-            cudaFree(plane);
-        }
-        throw;
-    }
-    image_.pitch[0] = width;
-    image_.pitch[1] = chroma_w;
-    image_.pitch[2] = chroma_w;
-}
-
-DevicePlanarYuv::~DevicePlanarYuv() {
-    for (unsigned char* plane : image_.channel) {
-        cudaFree(plane);
-    }
-}
-
-NvjpegEncoder::NvjpegEncoder(int quality, std::uint32_t width, std::uint32_t height) {
+NvjpegEncoder::NvjpegEncoder(int quality, HuffmanTables huffman, std::uint32_t width,
+                             std::uint32_t height) {
     if (quality < 1 || quality > 100) {
         throw std::invalid_argument("quality must be in [1, 100]");
     }
@@ -88,6 +33,9 @@ NvjpegEncoder::NvjpegEncoder(int quality, std::uint32_t width, std::uint32_t hei
         check_nvjpeg(nvjpegEncoderStateCreate(handle_, &state_, nullptr), "EncoderStateCreate");
         check_nvjpeg(nvjpegEncoderParamsCreate(handle_, &params_, nullptr), "EncoderParamsCreate");
         check_nvjpeg(nvjpegEncoderParamsSetQuality(params_, quality, nullptr), "SetQuality");
+        check_nvjpeg(nvjpegEncoderParamsSetOptimizedHuffman(
+                         params_, huffman == HuffmanTables::OPTIMIZED ? 1 : 0, nullptr),
+                     "SetOptimizedHuffman");
         check_nvjpeg(nvjpegEncoderParamsSetSamplingFactors(params_, NVJPEG_CSS_420, nullptr),
                      "SetSamplingFactors");
         std::size_t max_size{0};
@@ -120,16 +68,22 @@ void NvjpegEncoder::release() {
     }
 }
 
-JpegView NvjpegEncoder::encode(const DevicePlanarYuv& yuv) {
+Bitstream NvjpegEncoder::encode(const DevicePlanarYuv& yuv) {
+    nvjpegImage_t image{};
+    for (std::size_t p{0}; p < yuv.planes().size(); ++p) {
+        image.channel[p] = yuv.planes()[p].data;
+        image.pitch[p] = yuv.planes()[p].width;
+    }
+    const DevicePlanarYuv::Plane& luma{yuv.planes()[0]};
     check_nvjpeg(
-        nvjpegEncodeYUV(handle_, state_, params_, &yuv.image(), NVJPEG_CSS_420,
-                        static_cast<int>(yuv.width()), static_cast<int>(yuv.height()), nullptr),
+        nvjpegEncodeYUV(handle_, state_, params_, &image, NVJPEG_CSS_420,
+                        static_cast<int>(luma.width), static_cast<int>(luma.height), nullptr),
         "EncodeYUV");
     std::size_t length{buffer_.size()};
     check_nvjpeg(nvjpegEncodeRetrieveBitstream(handle_, state_, buffer_.data(), &length, nullptr),
                  "RetrieveBitstream");
     check_cuda(cudaStreamSynchronize(nullptr), "stream sync");
-    return JpegView{buffer_.data(), length};
+    return {buffer_.data(), length};
 }
 
 std::string nvjpeg_version() {

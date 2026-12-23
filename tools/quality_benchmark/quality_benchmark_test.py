@@ -3,7 +3,8 @@
 
 """Tests for the quality benchmark helpers and its metric contract.
 
-The codec encode paths (cujpegxl, nvJPEG) are not driven here.
+The codec encode paths (cujpegxl, nvJPEG, nvJPEG2000) are not tested for their own
+sake here.
 """
 
 from __future__ import annotations
@@ -23,10 +24,22 @@ import encoded_files
 import pygpumetrics
 import pylibjxl
 import pynvjpeg
+import pynvjpeg2000
 
 import quality_benchmark as qb
 
+ENCODE_BENCH = pathlib.Path("tools/benchmark/encode_bench")
 RGB_BENCH = pathlib.Path("tools/benchmark/rgb_bench")
+
+
+def _save_encodes(bench: pathlib.Path, inputs: list[pathlib.Path], width: int, height: int,
+                  save_dir: pathlib.Path, *args: str) -> list[encoded_files.EncodedFile]:
+    """Encode raw `inputs` with a benchmark program; returns the files it saved."""
+    save_dir.mkdir(exist_ok=True)
+    document = save_dir / f"{'_'.join(args)}.json"
+    subprocess.run([bench, f"--dims={width}x{height}", f"--save-dir={save_dir}",
+                    f"--output={document}", *args, *inputs], check=True)
+    return encoded_files.read_document(document)[1]
 
 
 def _gradient(width: int, height: int) -> np.ndarray:
@@ -90,6 +103,71 @@ class DecodeJpegTest(unittest.TestCase):
         jpeg = pynvjpeg.encode(nv12, 64, 64, 90)
         with self.assertRaisesRegex(RuntimeError, "corrupt"):
             qb.decode_jpeg(jpeg[:-100], cp.Colour())
+
+
+    def test_huffman_tables_change_the_size_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = pathlib.Path(tmp_dir)
+            raw = tmp / "gradient.nv12"
+            raw.write_bytes(cp.rgb_to_nv12(_gradient(320, 192)))
+            default, optimized = (
+                _save_encodes(ENCODE_BENCH, [raw], 320, 192, tmp / "saved", "--codec=nvjpeg",
+                              "--quality=80", f"--huffman={tables}")[0].read()
+                for tables in ("default", "optimized"))
+        self.assertLess(len(optimized), len(default))
+        np.testing.assert_array_equal(qb.decode_jpeg(optimized, cp.Colour()),
+                                      qb.decode_jpeg(default, cp.Colour()))
+
+
+class DecodeJpeg2000Test(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        self.tmp = pathlib.Path(tmp_dir.name)
+
+    def _encode(self, source: cp.Source) -> list[encoded_files.EncodedFile]:
+        frame = source.load()
+        raw = self.tmp / cp.frame_file_name(source, "nv12")
+        raw.write_bytes(frame.data)
+        return _save_encodes(ENCODE_BENCH, [raw], frame.width, frame.height, self.tmp / "saved",
+                             "--codec=nvjpeg2000", "--quality=100")
+
+    def _edge_source(self, width: int, height: int, colour: cp.Colour) -> cp.Source:
+        # At quality 100 a vertical edge passes through the irreversible
+        # transform unchanged.
+        def edge(plane_height: int, plane_width: int, left: int, right: int) -> np.ndarray:
+            columns = np.where(np.arange(plane_width) < plane_width // 2, left, right)
+            return np.broadcast_to(columns, (plane_height, plane_width)).astype(np.uint8)
+
+        chroma = ((height + 1) // 2, (width + 1) // 2)
+        path = self.tmp / f"edge_{width}x{height}_{colour.matrix}.yuv"
+        path.write_bytes(edge(height, width, 60, 190).tobytes()
+                         + edge(*chroma, 100, 150).tobytes() + edge(*chroma, 170, 90).tobytes())
+        [source] = cp.yuv_sources([path], width, height, 0, 1, colour)
+        return source
+
+    def test_lossless_signal_reproduces_the_reference(self) -> None:
+        for width, height in ((256, 128), (259, 45)):
+            for colour in (cp.Colour(), cp.Colour("bt601", "limited", "left")):
+                with self.subTest(width=width, height=height, colour=colour):
+                    source = self._edge_source(width, height, colour)
+                    [job] = qb.file_jobs([source], self._encode(source))
+                    _, [decoded] = qb.load_files(job, qb.decode_files_on_gpu(job, device=0))
+                    np.testing.assert_array_equal(decoded, source.load().rgb())
+
+    def test_scores_files_saved_by_the_benchmark_program(self) -> None:
+        path = self.tmp / "gradient.png"
+        Image.fromarray(_gradient(259, 181)).save(path)
+        source = cp.PngSource(path, cp.NATIVE)
+        [row] = qb.score_files(qb.file_jobs([source], self._encode(source)), qb.BenchConfig(),
+                               jobs=1)
+        self.assertEqual((row.codec, row.param, row.effort), ("nvjpeg2000", "q=100", None))
+        self.assertGreater(row.psnr_y, 45.0)
+
+    def test_rejects_truncated_files(self) -> None:
+        [file] = self._encode(self._edge_source(256, 128, cp.Colour()))
+        with self.assertRaisesRegex(RuntimeError, "StreamParse"):
+            pynvjpeg2000.decode_420(file.read()[:-100])
 
 
 class MetricContractTest(unittest.TestCase):
@@ -326,13 +404,9 @@ class EncodedFilesTest(unittest.TestCase):
         frame, reference = qb.prepare_frame(source)
         raw = self.tmp / cp.frame_file_name(source, "rgb")
         raw.write_bytes(reference.tobytes())
-        self.saved.mkdir()
-        for codec in ("libjxl", "gjxl"):
-            subprocess.run([RGB_BENCH, f"--codec={codec}", f"--dims={frame.width}x{frame.height}",
-                            "--distance=1", "--effort=3", f"--save-dir={self.saved}",
-                            f"--output={self.saved / codec}.json", raw], check=True)
         files = [file for codec in ("libjxl", "gjxl")
-                 for file in encoded_files.read_document(self.saved / f"{codec}.json")[1]]
+                 for file in _save_encodes(RGB_BENCH, [raw], frame.width, frame.height, self.saved,
+                                           f"--codec={codec}", "--distance=1", "--effort=3")]
         rows = qb.score_files(qb.file_jobs(sources, files), self.cfg, jobs=1)
         self.assertEqual([(row.codec, row.effort, row.param) for row in rows],
                          [("libjxl", 3, "d=1.0"), ("gjxl", 3, "d=1.0")])

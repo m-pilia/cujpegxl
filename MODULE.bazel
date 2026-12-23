@@ -142,6 +142,25 @@ http_archive(
     urls = ["https://github.com/yunho-c/gjxl/archive/%s.tar.gz" % GJXL_COMMIT],
 )
 
+NVJPEG2000_VERSION = "0.12.0.58"
+
+[
+    http_archive(
+        name = "nvjpeg2000_{}_{}".format(platform.replace("-", "_"), cuda),
+        build_file = "//third_party/nvjpeg2000:nvjpeg2000.BUILD.bazel",
+        sha256 = sha256,
+        strip_prefix = "libnvjpeg_2k-{}-{}_{}-archive".format(platform, NVJPEG2000_VERSION, cuda),
+        urls = ["https://developer.download.nvidia.com/compute/nvjpeg2000/redist/libnvjpeg_2k/{0}/libnvjpeg_2k-{0}-{1}_{2}-archive.tar.xz".format(platform, NVJPEG2000_VERSION, cuda)],
+    )
+    for platform, cuda, sha256 in [
+        ("linux-x86_64", "cuda12", "4fa571310cfd3a53c38bfad00da983e495422fb15d8376445bc0a28d5283ddb3"),
+        ("linux-x86_64", "cuda13", "6536c8ad151394c3cdb4f35a24cc93d092934796c0900f848607d44432cc11de"),
+        ("linux-aarch64", "cuda12", "f80b4feef67d476f89d47bca69211d1862afb14ad2b73d29b980ae0edfa7a6d4"),
+        # NVIDIA publishes no linux-aarch64 archive for CUDA 13.
+        ("linux-sbsa", "cuda13", "a95330b69ac66ffeee1dd2a209c12a37074152a81660b850fb8d5fe4abfc2e82"),
+    ]
+]
+
 PYTHON_VERSION = "3.12"
 
 python = use_extension(

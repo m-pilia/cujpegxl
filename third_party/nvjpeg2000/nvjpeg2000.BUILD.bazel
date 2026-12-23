@@ -1,0 +1,9 @@
+load("@rules_cc//cc:defs.bzl", "cc_import")
+
+cc_import(
+    name = "nvjpeg2000",
+    hdrs = glob(["include/*.h"]),
+    includes = ["include"],
+    static_library = "lib/libnvjpeg2k_static.a",
+    visibility = ["//visibility:public"],
+)

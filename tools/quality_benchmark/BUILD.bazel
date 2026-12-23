@@ -124,7 +124,10 @@ py_test(
 nanobind_extension(
     name = "pylibjpeg",
     testonly = True,
-    srcs = ["pylibjpeg.cc"],
+    srcs = [
+        "plane_array.h",
+        "pylibjpeg.cc",
+    ],
     deps = ["@libjpeg_turbo//:jpeg"],
 )
 
@@ -147,7 +150,29 @@ nanobind_extension(
     tags = ["gpu"],
     visibility = ["//visibility:public"],
     deps = [
+        "//tools/benchmark:check_cuda",
+        "//tools/benchmark:device_planar_yuv",
         "//tools/benchmark:nvjpeg_encoder",
+        "@cuda//:cuda_runtime_static",
+    ],
+)
+
+nanobind_extension(
+    name = "pynvjpeg2000",
+    testonly = True,
+    srcs = [
+        "plane_array.h",
+        "pynvjpeg2000.cc",
+    ],
+    # nvJPEG2000 formats its errors with iostreams, which crash if the statically
+    # linked libstdc++ shares its locale symbols with the copy NumPy loads.
+    linkopts = ["-Wl,--exclude-libs,ALL"],
+    tags = ["gpu"],
+    deps = [
+        "//third_party/nvjpeg2000",
+        "//tools/benchmark:check_cuda",
+        "//tools/benchmark:check_nvjpeg2000",
+        "//tools/benchmark:nvjpeg2000_encoder",
         "@cuda//:cuda_runtime_static",
     ],
 )
@@ -179,6 +204,7 @@ py_library(
         ":pylibjpeg",
         ":pylibjxl",
         ":pynvjpeg",
+        ":pynvjpeg2000",
         "//python:cujpegxl",
         "//tools/corpus:corpus_prep_lib",
         "//tools/corpus:dataset_input_lib",
@@ -210,7 +236,10 @@ py_binary(
 py_test(
     name = "quality_benchmark_test",
     srcs = ["quality_benchmark_test.py"],
-    data = ["//tools/benchmark:rgb_bench"],
+    data = [
+        "//tools/benchmark:encode_bench",
+        "//tools/benchmark:rgb_bench",
+    ],
     imports = [
         ".",
         "../corpus",
@@ -226,6 +255,7 @@ py_test(
         ":pygpumetrics",
         ":pylibjxl",
         ":pynvjpeg",
+        ":pynvjpeg2000",
         ":quality_benchmark_lib",
         "//tools/corpus:corpus_prep_lib",
         requirement("numpy"),

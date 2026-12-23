@@ -13,13 +13,9 @@
 #include <nlohmann/json.hpp>
 
 #include "tools/benchmark/bench_options.h"
+#include "tools/benchmark/bitstream.h"
 
 namespace cujpegxl::tools {
-
-struct Bitstream {
-    const std::uint8_t* data;
-    std::size_t size;
-};
 
 // Encodes the input file of the given index and returns its complete bitstream
 // in host memory, valid until the next call.

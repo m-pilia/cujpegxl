@@ -12,6 +12,8 @@
 
 #include <cuda_runtime.h>
 
+#include "tools/benchmark/check_cuda.h"
+#include "tools/benchmark/device_planar_yuv.h"
 #include "tools/benchmark/nvjpeg_encoder.h"
 
 namespace nb = nanobind;
@@ -24,12 +26,11 @@ nb::bytes encode_jpeg(const nb::ndarray<const std::uint8_t, nb::c_contig, nb::de
     if (nv12.size() != cujpegxl::tools::DevicePlanarYuv::nv12_bytes(width, height)) {
         throw std::invalid_argument("nv12 array must hold one tightly packed NV12 frame");
     }
-    if (cudaSetDevice(device) != cudaSuccess) {
-        throw std::runtime_error("cudaSetDevice failed");
-    }
+    cujpegxl::tools::check_cuda(cudaSetDevice(device), "cudaSetDevice");
     const cujpegxl::tools::DevicePlanarYuv yuv{nv12.data(), width, height};
-    cujpegxl::tools::NvjpegEncoder encoder{quality, width, height};
-    const cujpegxl::tools::JpegView jpeg{encoder.encode(yuv)};
+    cujpegxl::tools::NvjpegEncoder encoder{quality, cujpegxl::tools::HuffmanTables::DEFAULT, width,
+                                           height};
+    const cujpegxl::tools::Bitstream jpeg{encoder.encode(yuv)};
     return nb::bytes(jpeg.data, jpeg.size);
 }
 

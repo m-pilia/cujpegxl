@@ -4,9 +4,9 @@
 """Benchmark encode time on a set of images.
 
 The images are PNGs or frames of raw I420 sequences (4K masters downscaled to a
---rung, or at their own size), converted to NV12 frames. The cujpegxl and
-nvJPEG paths use the NV12 frames and exclude input upload from their timed
-window. Libjxl and gjxl receive RGB reconstructed from those same NV12 frames.
+--rung, or at their own size), converted to NV12 frames. The cujpegxl,
+nvJPEG and nvJPEG2000 paths use the NV12 frames and exclude input upload from
+their timed window. Libjxl and gjxl receive RGB reconstructed from those same NV12 frames.
 Gjxl uses its public C API, so its timed call includes input conversion,
 upload, encoding, and output publication.
 
@@ -181,12 +181,13 @@ def benchmark_codec(bench: pathlib.Path, group: FrameGroup, *, codec: str, itera
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codec", required=True,
-                        choices=["cujpegxl", "nvjpeg", "libjxl", "gjxl"])
+                        choices=["cujpegxl", "nvjpeg", "nvjpeg2000", "libjxl", "gjxl"])
     dataset_input.add_arguments(parser, "--rung")
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--distance", type=float, default=1.0, help="cujpegxl only.")
-    parser.add_argument("--quality", type=int, default=90, help="nvJPEG only.")
+    parser.add_argument("--quality", type=int, default=90,
+                        help="nvJPEG and nvJPEG2000 only.")
     parser.add_argument("--effort", type=int, default=None,
                         help="libjxl and gjxl only (1..10; default 7).")
     parser.add_argument("--pipeline-depth", type=int, default=None,

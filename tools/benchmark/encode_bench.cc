@@ -1,13 +1,13 @@
 // Copyright (c) 2026 Martino Pilia
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Benchmark the GPU encode time of raw images with cujpegxl or nvJPEG, or save
-// their bitstreams.
+// Benchmark the GPU encode time of raw images with cujpegxl, nvJPEG or nvJPEG2000
+// (HTJ2K), or save their bitstreams.
 //
 // The input files are loaded from disk and uploaded to the device once, then
 // each timed iteration drives only the on-device encode path (cujpegxl: XYB ->
-// DCT -> quantize -> entropy -> ISOBMFF assembly; nvJPEG: nvjpegEncodeYUV +
-// bitstream retrieve). All files passed to a single invocation must share the
+// DCT -> quantize -> entropy -> ISOBMFF assembly; nvJPEG and nvJPEG2000: encode
+// call + bitstream retrieve). All files passed to a single invocation must share the
 // same --dims. Iterations alternate across the input files so that any per-image
 // caching effects average out across the run.
 //
@@ -29,8 +29,8 @@
 // defaults iterations to 1, emits an NVTX range around every encode (also
 // emitted in the default mode, since NVTX is zero-cost when no profiler is
 // attached), and prints the nsys and ncu capture commands. Profiling support
-// for nvJPEG is intentionally omitted: nvJPEG is a fixed vendor baseline and
-// not an optimization target for this project.
+// for the vendor codecs is intentionally omitted: they are fixed baselines and
+// not optimization targets for this project.
 
 #include <chrono>
 #include <cstdint>
@@ -55,19 +55,25 @@
 #include "src/worker_pool.h"
 #include "tools/benchmark/bench_options.h"
 #include "tools/benchmark/bench_run.h"
+#include "tools/benchmark/check_cuda.h"
+#include "tools/benchmark/device_planar_yuv.h"
+#include "tools/benchmark/nvjpeg2000_encoder.h"
 #include "tools/benchmark/nvjpeg_encoder.h"
 #include "tools/metadata/run_metadata.h"
 
 namespace {
 
 using cujpegxl::tools::Bitstream;
+using cujpegxl::tools::check_cuda;
+using cujpegxl::tools::HuffmanTables;
 
 constexpr const char* USAGE =
-    "encode_bench: measure the GPU encode time of raw images with cujpegxl or nvJPEG,\n"
-    "or save their bitstreams.\n"
+    "encode_bench: measure the GPU encode time of raw images with cujpegxl, nvJPEG\n"
+    "or nvJPEG2000 (HTJ2K), or save their bitstreams.\n"
     "\n"
     "Usage:\n"
-    "  encode_bench --codec=<cujpegxl|nvjpeg> --dims=WxH [options] <file1> [...]\n"
+    "  encode_bench --codec=<cujpegxl|nvjpeg|nvjpeg2000> --dims=WxH [options] <file1>\n"
+    "               [...]\n"
     "\n"
     "Input files are raw NV12 (4:2:0) frames of W*H luma bytes and\n"
     "ceil(H/2) rows of ceil(W/2) chroma pairs, or raw RGB frames of W*H 3-byte\n"
@@ -75,7 +81,8 @@ constexpr const char* USAGE =
     "performed once at startup and excluded from the timed window.\n"
     "\n"
     "Options:\n"
-    "  --codec=<cujpegxl|nvjpeg>   Encoder to benchmark (required).\n"
+    "  --codec=<cujpegxl|nvjpeg|nvjpeg2000>\n"
+    "                              Encoder to benchmark (required).\n"
     "  --distance=F                cujpegxl Butteraugli distance (default 1.0).\n"
     "  --pipeline-depth=N          cujpegxl frames in flight (default 4).\n"
     "  --format=<nv12|rgb8>        Input format (default nv12); rgb8 is cujpegxl\n"
@@ -84,7 +91,11 @@ constexpr const char* USAGE =
     "  --range=<full|limited>      cujpegxl sample range of nv12 (default full).\n"
     "  --siting=<center|left>      cujpegxl horizontal chroma siting of nv12\n"
     "                              (default center).\n"
-    "  --quality=N                 nvJPEG quality 1..100 (default 90).\n"
+    "  --quality=N                 nvJPEG quality or nvJPEG2000 Q factor 1..100\n"
+    "                              (default 90).\n"
+    "  --huffman=<default|optimized>\n"
+    "                              nvJPEG Huffman tables: the standard's example\n"
+    "                              tables (default), or optimized for each image.\n"
     "  --profile                   cujpegxl only: defaults iterations to 1, wraps\n"
     "                              each encode in an NVTX range for nsys/ncu capture,\n"
     "                              and prints the capture commands.\n";
@@ -93,19 +104,13 @@ struct Options {
     cujpegxl::tools::BenchOptions bench;
     std::optional<std::int64_t> pipeline_depth;
     std::optional<std::int64_t> quality;
+    HuffmanTables huffman{HuffmanTables::DEFAULT};
     cujpegxl::InputFormat format{cujpegxl::InputFormat::NV12};
     cujpegxl::YcbcrMatrix matrix{cujpegxl::YcbcrMatrix::BT709};
     cujpegxl::YcbcrRange range{cujpegxl::YcbcrRange::FULL};
     cujpegxl::ChromaSiting siting{cujpegxl::ChromaSiting::CENTER};
     bool profile{false};
 };
-
-void check_cuda(cudaError_t error, const char* what) {
-    if (error != cudaSuccess) {
-        throw std::runtime_error(std::string("cuda ") + what +
-                                 " failed: " + cudaGetErrorString(error));
-    }
-}
 
 template <typename Enum>
 void add_choice(cujpegxl::tools::OptionParser& parser, const std::string& name, Enum& value,
@@ -128,6 +133,8 @@ void parse_options(const std::vector<std::string>& args, Options& options) {
     options.bench.add_to(parser);
     parser.add_integer("--pipeline-depth", options.pipeline_depth, 1);
     parser.add_integer("--quality", options.quality, 1, 100);
+    add_choice(parser, "--huffman", options.huffman,
+               {{"default", HuffmanTables::DEFAULT}, {"optimized", HuffmanTables::OPTIMIZED}});
     add_choice(parser, "--format", options.format,
                {{"nv12", cujpegxl::InputFormat::NV12}, {"rgb8", cujpegxl::InputFormat::RGB8}});
     add_choice(parser, "--matrix", options.matrix,
@@ -145,8 +152,11 @@ void parse_options(const std::vector<std::string>& args, Options& options) {
 
     options.bench.validate();
     const std::string& codec{options.bench.codec};
-    if (codec != "cujpegxl" && codec != "nvjpeg") {
-        throw std::invalid_argument("--codec must be 'cujpegxl' or 'nvjpeg'");
+    if (codec != "cujpegxl" && codec != "nvjpeg" && codec != "nvjpeg2000") {
+        throw std::invalid_argument("--codec must be 'cujpegxl', 'nvjpeg' or 'nvjpeg2000'");
+    }
+    if (options.huffman != HuffmanTables::DEFAULT && codec != "nvjpeg") {
+        throw std::invalid_argument("--huffman is only supported with --codec=nvjpeg");
     }
     if (options.profile && codec != "cujpegxl") {
         throw std::invalid_argument("--profile is only supported with --codec=cujpegxl");
@@ -342,30 +352,54 @@ nlohmann::json run_cujpegxl(const Options& options, nlohmann::json& metadata) {
         measure_pipelined(options.bench, images, encoder, static_cast<float>(distance)))});
 }
 
-nlohmann::json run_nvjpeg(const Options& options) {
-    const std::uint32_t width{options.bench.width};
-    const std::uint32_t height{options.bench.height};
+// Encodes with `encoder`, whose encode() takes a DevicePlanarYuv.
+template <typename Encoder>
+nlohmann::json run_planar(const Options& options, const nlohmann::json& settings,
+                          const std::string& extension, Encoder& encoder) {
     std::vector<std::unique_ptr<cujpegxl::tools::DevicePlanarYuv>> images;
     for (const std::string& file : options.bench.files) {
         images.push_back(std::make_unique<cujpegxl::tools::DevicePlanarYuv>(
-            cujpegxl::tools::read_input(file, DeviceImage::packed_bytes(options)).data(), width,
-            height));
+            cujpegxl::tools::read_input(file, DeviceImage::packed_bytes(options)).data(),
+            options.bench.width, options.bench.height));
     }
 
-    const std::int32_t quality{static_cast<std::int32_t>(options.quality.value_or(90))};
-    cujpegxl::tools::NvjpegEncoder encoder{quality, width, height};
-    const cujpegxl::tools::Encode encode{[&](std::size_t input) -> Bitstream {
-        nvtxRangePushA("nvjpeg_encode");
-        const cujpegxl::tools::JpegView jpeg{encoder.encode(*images[input])};
+    const std::string range{options.bench.codec + "_encode"};
+    const cujpegxl::tools::Encode encode{[&](std::size_t input) {
+        nvtxRangePushA(range.c_str());
+        const Bitstream bitstream{encoder.encode(*images[input])};
         nvtxRangePop();
-        return {jpeg.data, jpeg.size};
+        return bitstream;
     }};
-    const nlohmann::json settings{{"quality", quality}};
     if (options.bench.save_dir) {
-        return cujpegxl::tools::save_encodes(options.bench, settings, ".jpg", encode);
+        return cujpegxl::tools::save_encodes(options.bench, settings, extension, encode);
     }
     return nlohmann::json::array({cujpegxl::tools::timing_row(
         options.bench, settings, cujpegxl::tools::measure_sequential(options.bench, encode))});
+}
+
+nlohmann::json run_nvjpeg(const Options& options) {
+    const std::int32_t quality{static_cast<std::int32_t>(options.quality.value_or(90))};
+    cujpegxl::tools::NvjpegEncoder encoder{quality, options.huffman, options.bench.width,
+                                           options.bench.height};
+    const char* const huffman{options.huffman == HuffmanTables::OPTIMIZED ? "optimized"
+                                                                          : "default"};
+    return run_planar(options, {{"quality", quality}, {"huffman", huffman}}, ".jpg", encoder);
+}
+
+nlohmann::json run_nvjpeg2000(const Options& options) {
+    const std::int32_t quality{static_cast<std::int32_t>(options.quality.value_or(90))};
+    cujpegxl::tools::Nvjpeg2000Encoder encoder{quality, options.bench.width, options.bench.height};
+    return run_planar(options, {{"quality", quality}}, ".jhc", encoder);
+}
+
+nlohmann::json run_codec(const Options& options, nlohmann::json& metadata) {
+    if (options.bench.codec == "nvjpeg") {
+        return run_nvjpeg(options);
+    }
+    if (options.bench.codec == "nvjpeg2000") {
+        return run_nvjpeg2000(options);
+    }
+    return run_cujpegxl(options, metadata);
 }
 
 void print_capture_commands(const cujpegxl::tools::BenchOptions& options) {
@@ -390,13 +424,13 @@ int run(const std::vector<std::string>& command) {
     nlohmann::json metadata = cujpegxl::tools::run_metadata("encode_bench", command);
     metadata["gpu"] = cujpegxl::tools::gpu_metadata(device);
     metadata["libraries"]["nvjpeg"] = cujpegxl::tools::nvjpeg_version();
+    metadata["libraries"]["nvjpeg2000"] = cujpegxl::tools::nvjpeg2000_version();
     metadata["dataset"] =
         cujpegxl::tools::dataset_metadata(options.bench.dataset, options.bench.files);
 
     std::printf("encode_bench: %s, %zu images of %ux%u\n", options.bench.codec.c_str(),
                 options.bench.files.size(), options.bench.width, options.bench.height);
-    const nlohmann::json rows =
-        options.bench.codec == "cujpegxl" ? run_cujpegxl(options, metadata) : run_nvjpeg(options);
+    const nlohmann::json rows = run_codec(options, metadata);
     if (options.profile) {
         print_capture_commands(options.bench);
     }
