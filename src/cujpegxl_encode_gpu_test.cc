@@ -837,17 +837,28 @@ TEST(CujpegxlEncodeGpu, PipelinesFramesInOrder) {
     }
 }
 
+// `input` with a luma pitch that is not texture-aligned, so that the encoder
+// copies the plane, and that CUDA rejects before any device work.
+cujpegxl_input uncopyable_input(cujpegxl_input input) {
+    int max_pitch{0};
+    EXPECT_EQ(cudaDeviceGetAttribute(&max_pitch, cudaDevAttrMaxPitch, 0), cudaSuccess);
+    input.pitches[0] = static_cast<std::size_t>(max_pitch) + 2;
+    return input;
+}
+
+// Leaves a CUDA error pending on the calling thread.
+void leave_pending_error() {
+    int value{0};
+    EXPECT_NE(cudaDeviceGetAttribute(&value, cudaDevAttrMaxPitch, 9999), cudaSuccess);
+    EXPECT_NE(cudaPeekAtLastError(), cudaSuccess);
+}
+
 TEST(CujpegxlEncodeGpu, FailedSubmitAddsNoFrame) {
     const cujpegxl_config config{512, 512, 1.0f};
     DeviceImage nv12{};
     ASSERT_TRUE(upload(sawtooth_nv12(config.width, config.height), nv12));
     const cujpegxl_input input{input_of(CUJPEGXL_FORMAT_NV12, nv12)};
-    int max_pitch{0};
-    ASSERT_EQ(cudaDeviceGetAttribute(&max_pitch, cudaDevAttrMaxPitch, 0), cudaSuccess);
-    // Not texture-aligned, so that the encoder copies the plane, which CUDA
-    // rejects at this pitch before any device work.
-    cujpegxl_input uncopyable{input};
-    uncopyable.pitches[0] = static_cast<std::size_t>(max_pitch) + 2;
+    const cujpegxl_input uncopyable{uncopyable_input(input)};
 
     std::size_t bound{0};
     ASSERT_EQ(cujpegxl_max_output_size(&config, &bound), CUJPEGXL_OK);
@@ -860,9 +871,8 @@ TEST(CujpegxlEncodeGpu, FailedSubmitAddsNoFrame) {
     ASSERT_EQ(cujpegxl_encoder_create(&config, 0, 2, &encoder), CUJPEGXL_OK);
     ASSERT_EQ(cujpegxl_encoder_submit(encoder, &input, &outputs[0]), CUJPEGXL_OK);
     EXPECT_EQ(cujpegxl_encoder_submit(encoder, &uncopyable, &outputs[1]), CUJPEGXL_INTERNAL_ERROR);
-    // Clears the error, which would otherwise fail this thread's next submit.
-    cudaGetLastError();
-    ASSERT_EQ(cujpegxl_encoder_submit(encoder, &input, &outputs[2]), CUJPEGXL_OK);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaSuccess);
+    EXPECT_EQ(cujpegxl_encoder_submit(encoder, &input, &outputs[2]), CUJPEGXL_OK);
     cujpegxl_output* received{nullptr};
     EXPECT_EQ(cujpegxl_encoder_receive(encoder, &received), CUJPEGXL_OK);
     EXPECT_EQ(received, &outputs[0]);
@@ -874,6 +884,30 @@ TEST(CujpegxlEncodeGpu, FailedSubmitAddsNoFrame) {
     EXPECT_GT(outputs[0].size, 0u);
     EXPECT_EQ(outputs[2].size, outputs[0].size);
     EXPECT_EQ(buffers[2], buffers[0]);
+}
+
+TEST(CujpegxlEncodeGpu, IgnoresPendingErrorOfCaller) {
+    const cujpegxl_config config{512, 512, 1.0f};
+    DeviceImage nv12{};
+    ASSERT_TRUE(upload(sawtooth_nv12(config.width, config.height), nv12));
+    const cujpegxl_input input{input_of(CUJPEGXL_FORMAT_NV12, nv12)};
+    const std::vector<std::uint8_t> expected{encode(config, input)};
+    ASSERT_FALSE(expected.empty());
+    std::vector<std::uint8_t> file(expected.size(), 0);
+    cujpegxl_output output{file.data(), 0, file.size()};
+
+    leave_pending_error();
+    cujpegxl_encoder* encoder{nullptr};
+    ASSERT_EQ(cujpegxl_encoder_create(&config, 0, 1, &encoder), CUJPEGXL_OK);
+    leave_pending_error();
+    ASSERT_EQ(cujpegxl_encoder_submit(encoder, &input, &output), CUJPEGXL_OK);
+    leave_pending_error();
+    cujpegxl_output* received{nullptr};
+    EXPECT_EQ(cujpegxl_encoder_receive(encoder, &received), CUJPEGXL_OK);
+    cujpegxl_encoder_destroy(encoder);
+
+    EXPECT_EQ(output.size, expected.size());
+    EXPECT_EQ(file, expected);
 }
 
 // A growing number of frames that another thread can wait for.
@@ -901,8 +935,9 @@ private:
 class PipelinesOnTwoThreads : public testing::TestWithParam<std::uint32_t> {};
 
 // Each thread waits for the other only after it finds the pipeline full or
-// empty. The frame sizes and the pauses before the submits vary, so that older
-// frames complete at any point of a submit.
+// empty, or before a submit that fails for its input. The frame sizes and the
+// pauses before the submits vary, so that older frames complete at any point of
+// a submit. Both threads have CUDA errors pending.
 TEST_P(PipelinesOnTwoThreads, LikeSerialEncoding) {
     constexpr std::size_t FRAMES{64};
     const std::uint32_t depth{GetParam()};
@@ -935,6 +970,14 @@ TEST_P(PipelinesOnTwoThreads, LikeSerialEncoding) {
         for (std::size_t i{0}; i < FRAMES; ++i) {
             std::this_thread::sleep_for(std::chrono::microseconds{250 * (i % 8)});
             EXPECT_EQ(cujpegxl_encoder_configure(encoder, &configs[i]), CUJPEGXL_OK);
+            if (i % 4 == 1) {
+                const cujpegxl_input uncopyable{uncopyable_input(inputs[i])};
+                received.wait_for(std::max<std::size_t>(i + 1, depth) - depth);
+                EXPECT_EQ(cujpegxl_encoder_submit(encoder, &uncopyable, &outputs[i]),
+                          CUJPEGXL_INTERNAL_ERROR);
+            } else if (i % 4 == 3) {
+                leave_pending_error();
+            }
             cujpegxl_status status{cujpegxl_encoder_submit(encoder, &inputs[i], &outputs[i])};
             if (status == CUJPEGXL_PIPELINE_FULL) {
                 received.wait_for(i + 1 - depth);
@@ -949,6 +992,7 @@ TEST_P(PipelinesOnTwoThreads, LikeSerialEncoding) {
         submitted.advance_to(FRAMES);
     }};
     std::vector<cujpegxl_output*> received_outputs{};
+    leave_pending_error();
     for (std::size_t i{0}; i < FRAMES; ++i) {
         cujpegxl_output* output{nullptr};
         cujpegxl_status status{cujpegxl_encoder_receive(encoder, &output)};

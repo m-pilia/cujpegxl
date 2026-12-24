@@ -137,7 +137,12 @@ cujpegxl_status cujpegxl_max_output_size(const cujpegxl_config* config, size_t* 
  * encoder must not overlap: neither two submit or configure calls, nor two
  * receive calls, nor `cujpegxl_encoder_destroy` and any other call. A submit
  * that overlaps a receive may take the place of the frame being received, whose
- * `output` stays in use until that receive returns. */
+ * `output` stays in use until that receive returns.
+ *
+ * CUDA failures are reported only through the returned status. A CUDA error
+ * pending on the calling thread (see cudaGetLastError) does not by itself make
+ * a call fail, but create, submit and destroy may discard it if the caller
+ * shares the encoder's copy of the CUDA runtime. */
 cujpegxl_status cujpegxl_encoder_create(const cujpegxl_config* config, int32_t device_ordinal,
                                         uint32_t pipeline_depth, cujpegxl_encoder** out_encoder);
 

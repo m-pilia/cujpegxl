@@ -60,8 +60,6 @@ void check(cujpegxl_status status, const char* operation) {
 
 void check_cuda(cudaError_t error, const char* operation) {
     if (error != cudaSuccess) {
-        // The library checks the last error after its launches.
-        cudaGetLastError();
         throw std::runtime_error(std::string{operation} + ": " + cudaGetErrorString(error));
     }
 }
@@ -275,7 +273,6 @@ void import_cuda_array_interface(nb::handle source, const char* name, std::int32
     const bool device_memory{
         cudaPointerGetAttributes(&attributes, view.data) == cudaSuccess &&
         (attributes.type == cudaMemoryTypeDevice || attributes.type == cudaMemoryTypeManaged)};
-    cudaGetLastError();
     if (!device_memory || attributes.device != device) {
         throw std::invalid_argument(std::string{name} + " is not memory of device " +
                                     std::to_string(device));
@@ -435,7 +432,6 @@ public:
         }
         producer_event_.reset();
         in_flight_ = 0;
-        cudaGetLastError();
     }
 
 private:
@@ -482,7 +478,6 @@ private:
                 // A failed frame's uploads and device work may still be reading
                 // its inputs and the slot's upload buffers.
                 cudaDeviceSynchronize();
-                cudaGetLastError();
                 throw;
             }
         }
@@ -506,7 +501,6 @@ private:
                 const cujpegxl::CallerContextGuard context_guard{};
                 cudaSetDevice(device_);
                 cudaDeviceSynchronize();
-                cudaGetLastError();
             }
         }
         Slot& slot{slots_[oldest_]};

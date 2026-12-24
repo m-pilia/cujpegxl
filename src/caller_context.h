@@ -8,8 +8,14 @@
 
 namespace cujpegxl {
 
-// Also restores the absence of a current context. Without a driver no context
-// can be current, and the guard does nothing.
+// Restores the calling thread's current context, or the absence of one. Without
+// a driver no context can be current, and there is nothing to restore.
+//
+// Also separates the CUDA errors of the guarded code from the caller's: the
+// runtime keeps a thread's last error until cudaGetLastError() reads it, so one
+// left by earlier calls would pass for a failed kernel launch. An error pending
+// at either end of the guard's lifetime is discarded, as the runtime offers no
+// way to put it back.
 class CallerContextGuard {
 public:
     CallerContextGuard();

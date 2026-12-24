@@ -29,7 +29,6 @@ const DriverContextApi& driver_context_api() {
             cudaGetDriverEntryPointByVersion("cuCtxSetCurrent", &set_current, 4000,
                                              cudaEnableDefault, &set_found) == cudaSuccess &&
             set_found == cudaDriverEntryPointSuccess};
-        cudaGetLastError();
         if (!found) {
             return DriverContextApi{};
         }
@@ -44,12 +43,14 @@ const DriverContextApi& driver_context_api() {
 CallerContextGuard::CallerContextGuard() {
     const DriverContextApi& api{driver_context_api()};
     saved_ = api.get_current != nullptr && api.get_current(&context_) == CUDA_SUCCESS;
+    cudaGetLastError();
 }
 
 CallerContextGuard::~CallerContextGuard() {
     if (saved_) {
         driver_context_api().set_current(context_);
     }
+    cudaGetLastError();
 }
 
 }  // namespace cujpegxl
