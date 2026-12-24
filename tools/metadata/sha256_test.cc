@@ -4,12 +4,22 @@
 #include "tools/metadata/sha256.h"
 
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include <gtest/gtest.h>
 
 namespace cujpegxl::tools {
 namespace {
+
+// Fails to read past its initial content.
+class FailingBuffer : public std::stringbuf {
+public:
+    using std::stringbuf::stringbuf;
+
+protected:
+    int_type underflow() override { throw std::runtime_error{"I/O error"}; }
+};
 
 std::string sha256_of(const std::string& message) {
     std::istringstream input{message};
@@ -33,6 +43,12 @@ TEST(Sha256Test, TwoBlockMessage) {
 TEST(Sha256Test, MessageSpanningSeveralReads) {
     EXPECT_EQ(sha256_of(std::string(1000000, 'a')),
               "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+TEST(Sha256Test, ReadErrorAfterSomeBytesThrows) {
+    FailingBuffer buffer{"abc"};
+    std::istream input{&buffer};
+    EXPECT_THROW(sha256_hex(input), std::runtime_error);
 }
 
 }  // namespace

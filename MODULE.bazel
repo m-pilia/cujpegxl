@@ -81,6 +81,7 @@ bazel_dep(name = "rules_oci", version = "2.3.0", dev_dependency = True)
 bazel_dep(name = "aspect_rules_lint", version = "2.7.2", dev_dependency = True)
 bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.3", dev_dependency = True)
 bazel_dep(name = "libjpeg_turbo", version = "3.2.2", dev_dependency = True)
+bazel_dep(name = "boringssl", version = "0.20261208.0", dev_dependency = True)
 
 # aspect_rules_lint pulls rules_buf -> gazelle -> rules_go@0.42.0, whose
 # go_toolchain registration references the CcInfo symbol removed in our pinned

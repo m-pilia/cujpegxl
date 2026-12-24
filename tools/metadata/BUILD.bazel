@@ -37,6 +37,7 @@ cc_library(
     name = "sha256",
     srcs = ["sha256.cc"],
     hdrs = ["sha256.h"],
+    deps = ["@boringssl//:crypto"],
 )
 
 cc_test(
