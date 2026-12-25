@@ -380,8 +380,6 @@ def write_bd_rates(rates, paths, anchor_label, split_param, output):
         "min_points": bd_rate.MIN_POINTS,
         "min_coverage": bd_rate.MIN_COVERAGE,
         "confidence": bd_rate.CONFIDENCE,
-        "bootstrap_resamples": bd_rate.BOOTSTRAP_RESAMPLES,
-        "bootstrap_seed": bd_rate.BOOTSTRAP_SEED,
     }
     run_document.write({"metadata": metadata, "rows": [r.to_json() for r in rates]}, output)
 

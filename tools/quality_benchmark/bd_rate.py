@@ -17,16 +17,13 @@ import statistics
 from dataclasses import dataclass
 from typing import Iterable, NamedTuple, Sequence
 
-import numpy as np
 from scipy.interpolate import PchipInterpolator
-from scipy.stats import wilcoxon
+from scipy.stats import t, wilcoxon
 
 MIN_POINTS = 4
 # Of the anchor's quality range, in the whole range and in each window.
 MIN_COVERAGE = 0.5
 CONFIDENCE = 0.95
-BOOTSTRAP_RESAMPLES = 10_000
-BOOTSTRAP_SEED = 0
 
 FULL = "full"
 ABOVE = "above"
@@ -119,14 +116,12 @@ class Summary:
     min_coverage: float | None
 
 
-def bootstrap_interval(log_ratios: Sequence[float]) -> tuple[float, float]:
-    """The percentile interval of the mean."""
-    values = np.asarray(log_ratios)
-    draws = np.random.default_rng(BOOTSTRAP_SEED).integers(
-        len(values), size=(BOOTSTRAP_RESAMPLES, len(values)))
-    tail = (1.0 - CONFIDENCE) / 2.0
-    low, high = np.quantile(values[draws].mean(axis=1), [tail, 1.0 - tail])
-    return float(low), float(high)
+def t_interval(values: Sequence[float]) -> tuple[float, float]:
+    """The confidence interval of the mean of at least two values."""
+    mean = statistics.fmean(values)
+    quantile = float(t.ppf((1.0 + CONFIDENCE) / 2.0, len(values) - 1))
+    half_width = quantile * statistics.stdev(values) / math.sqrt(len(values))
+    return mean - half_width, mean + half_width
 
 
 def summarize(overlaps: Sequence[Overlap]) -> Summary:
@@ -137,7 +132,7 @@ def summarize(overlaps: Sequence[Overlap]) -> Summary:
     log_ratios, coverages = zip(*valid)
     percents = [percent(d) for d in log_ratios]
     several = len(valid) >= 2
-    interval = [percent(d) for d in bootstrap_interval(log_ratios)] if several else [None, None]
+    interval = [percent(d) for d in t_interval(log_ratios)] if several else [None, None]
     return Summary(
         n=len(valid),
         missing=missing,

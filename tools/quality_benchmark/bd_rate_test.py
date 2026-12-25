@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import itertools
 import math
-import statistics
+import random
 import unittest
 
 import bd_rate
@@ -98,13 +98,26 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(single.mean, bd_rate.percent(0.1))
         self.assertIsNone(single.ci_low)
 
-    def test_bootstrap_interval_matches_the_normal_approximation(self) -> None:
-        normal = statistics.NormalDist(0.1, 0.05)
-        sample = [normal.inv_cdf((i + 0.5) / 200) for i in range(200)]
-        low, high = bd_rate.bootstrap_interval(sample)
-        half_width = 1.96 * statistics.pstdev(sample) / math.sqrt(len(sample))
-        self.assertAlmostEqual(low, 0.1 - half_width, delta=0.05 * half_width)
-        self.assertAlmostEqual(high, 0.1 + half_width, delta=0.05 * half_width)
+    def test_interval_of_the_mean_log_ratio(self) -> None:
+        # Mean 0.2 and standard deviation 0.1, with the t quantile 4.303 for 2 degrees of freedom.
+        summary = bd_rate.summarize([Overlap(1.0, d) for d in (0.1, 0.2, 0.3)])
+        half_width = 4.303 * 0.1 / math.sqrt(3)
+        self.assertAlmostEqual(summary.ci_low, bd_rate.percent(0.2 - half_width), places=2)
+        self.assertAlmostEqual(summary.ci_high, bd_rate.percent(0.2 + half_width), places=2)
+
+    def test_interval_of_equal_values_has_no_width(self) -> None:
+        for log_ratio in (0.0, 0.1):
+            summary = bd_rate.summarize([Overlap(1.0, log_ratio)] * 3)
+            self.assertEqual((summary.ci_low, summary.ci_high), (summary.mean, summary.mean))
+
+    def test_interval_covers_the_true_mean_in_about_95_percent_of_samples(self) -> None:
+        generator = random.Random(1)
+        samples = 4000
+        covered = 0
+        for _ in range(samples):
+            low, high = bd_rate.t_interval([generator.gauss(0.1, 0.05) for _ in range(16)])
+            covered += low <= 0.1 <= high
+        self.assertAlmostEqual(covered / samples, 0.95, delta=0.015)
 
 
 class SignificanceTest(unittest.TestCase):

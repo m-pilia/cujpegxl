@@ -251,10 +251,7 @@ py_library(
     name = "bd_rate",
     srcs = ["bd_rate.py"],
     imports = ["."],
-    deps = [
-        requirement("numpy"),
-        requirement("scipy"),
-    ],
+    deps = [requirement("scipy")],
 )
 
 py_test(
