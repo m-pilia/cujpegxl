@@ -47,6 +47,7 @@ constexpr EncodeResult ENCODE_FAILED{EncodeStatus::FAILED, 0};
 // the host codes a batch while the device packs and copies the next ones.
 constexpr std::size_t AC_BATCHES{4};
 
+constexpr std::size_t TEXTURE_ADDRESS_ALIGNMENT{512};
 constexpr std::size_t TEXTURE_PITCH_ALIGNMENT{32};
 
 // About one wake-up latency of a blocked pool thread.
@@ -60,15 +61,16 @@ std::size_t aligned_plane_pitch(std::size_t width) {
     return (width + 511) & ~std::size_t{511};
 }
 
-// `image` with each plane whose pitch a texture cannot sample replaced by its
-// copy into `aligned` at aligned_plane_pitch(width), enqueued on `stream`.
-// Nullopt on a CUDA error.
+// `image` with each plane whose address or pitch a texture cannot sample
+// replaced by its copy into `aligned` at aligned_plane_pitch(width), enqueued
+// on `stream`. Nullopt on a CUDA error.
 std::optional<InputImage> texture_image(InputImage image, std::size_t width,
                                         const std::array<std::uint8_t*, 2>& aligned,
                                         cudaStream_t stream) {
     const FormatInfo& info{format_info(image.format)};
     for (std::size_t p{0}; p < info.plane_count; ++p) {
-        if (image.pitches[p] % TEXTURE_PITCH_ALIGNMENT == 0) {
+        if (reinterpret_cast<std::uintptr_t>(image.planes[p]) % TEXTURE_ADDRESS_ALIGNMENT == 0 &&
+            image.pitches[p] % TEXTURE_PITCH_ALIGNMENT == 0) {
             continue;
         }
         const std::size_t pitch{aligned_plane_pitch(width)};
@@ -167,16 +169,15 @@ private:
     std::size_t capacity_{0};
 };
 
-// Hands out consecutive aligned ranges from address `base`; with base 0 it only
-// measures their total size.
+// Hands out consecutive ranges from address `base`, each aligned for a texture;
+// with base 0 it only measures their total size.
 class ArenaCarver {
 public:
     explicit ArenaCarver(std::uintptr_t base) : base_{base} {}
 
     template <typename T>
     T* take(std::size_t count) {
-        constexpr std::size_t ALIGNMENT{256};
-        offset_ = (offset_ + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+        offset_ = (offset_ + TEXTURE_ADDRESS_ALIGNMENT - 1) & ~(TEXTURE_ADDRESS_ALIGNMENT - 1);
         T* const p{reinterpret_cast<T*>(base_ + offset_)};
         offset_ += count * sizeof(T);
         return p;

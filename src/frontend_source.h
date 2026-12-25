@@ -23,8 +23,9 @@ namespace cujpegxl {
 
 // Textures over a semi-planar 4:2:0 image (see InputImage): the luma plane,
 // point-sampled as the correctly rounded v / 255, and the chroma plane,
-// linearly filtered. Both pitches must be 32-byte aligned. Destruction first
-// waits, blocking, for `stream`, where the front end reads the textures.
+// linearly filtered. The planes must be 512-byte aligned and their pitches
+// 32-byte aligned. Destruction first waits, blocking, for `stream`, where the
+// front end reads the textures.
 class Nv12Textures {
 public:
     Nv12Textures(const InputImage& image, cudaStream_t stream);
@@ -113,10 +114,10 @@ using FrontendSource = std::variant<Nv12Source<ChromaOrder::CB_CR>, Nv12Source<C
                                     PackedYuv422Source, PackedRgb8Source>;
 
 // The front end's source of `image`, which must stay unchanged while the front
-// end reads it. Only the semi-planar formats are read through textures, which
-// need 32-byte-aligned pitches; the UYVY and YUYV plane address and pitch must
-// be 4-byte aligned (see PlaneGeometry). Destruction first waits, blocking, for
-// `stream`, where the front end reads the textures.
+// end reads it. Only the semi-planar formats are read through textures, with
+// the alignments of Nv12Textures; the UYVY and YUYV plane address and pitch
+// must be 4-byte aligned (see PlaneGeometry). Destruction first waits,
+// blocking, for `stream`, where the front end reads the textures.
 class FrontendInput {
 public:
     FrontendInput(const InputImage& image, cudaStream_t stream);

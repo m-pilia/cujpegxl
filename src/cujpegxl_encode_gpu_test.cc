@@ -655,6 +655,30 @@ TEST_P(EncodesFormat, IndependentOfPitch) {
     }
 }
 
+// Offsets that misalign the planes for textures, and one that does not. The
+// pitches are texture-aligned.
+TEST_P(EncodesFormat, IndependentOfPlaneAddress) {
+    const cujpegxl_config config{512, 384, 1.0f};
+    const HostImage image{convert(gradient_rgb(config.width, config.height), GetParam())};
+    const std::vector<std::uint8_t> expected{encode(config, image)};
+    ASSERT_FALSE(expected.empty());
+    for (const std::size_t offset : {4, 256, 512}) {
+        DeviceImage memory{};
+        cujpegxl_input input{};
+        input.format = GetParam();
+        for (std::size_t p{0}; p < image.planes.size(); ++p) {
+            const std::vector<std::uint8_t>& plane{image.planes[p]};
+            ASSERT_EQ(cudaMalloc(&memory.planes[p], offset + plane.size()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(memory.planes[p] + offset, plane.data(), plane.size(),
+                                 cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            input.planes[p] = memory.planes[p] + offset;
+            input.pitches[p] = image.row_bytes(p);
+        }
+        EXPECT_EQ(encode(config, input), expected) << "offset " << offset;
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Formats, EncodesFormat, testing::ValuesIn(ALL_FORMATS),
                          [](const testing::TestParamInfo<cujpegxl_format>& info) {
                              return format_name(info.param);

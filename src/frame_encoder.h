@@ -72,8 +72,8 @@ public:
     //
     // The image is read after the work enqueued on `input_stream`, a stream of
     // the encoder's device, before the call. The semi-planar formats are read
-    // through textures, which require 32-byte-aligned row pitches; a plane
-    // whose pitch is not aligned is first copied into an aligned buffer.
+    // through textures; a plane whose address or pitch these cannot sample is
+    // first copied into an aligned buffer.
     // `distance` drives quantization. Single-AC-group frames use the
     // combined-section layout and are not handled here.
     //
