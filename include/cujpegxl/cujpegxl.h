@@ -142,7 +142,9 @@ cujpegxl_status cujpegxl_max_output_size(const cujpegxl_config* config, size_t* 
  * CUDA failures are reported only through the returned status. A CUDA error
  * pending on the calling thread (see cudaGetLastError) does not by itself make
  * a call fail, but create, submit and destroy may discard it if the caller
- * shares the encoder's copy of the CUDA runtime. */
+ * shares the encoder's copy of the CUDA runtime.
+ *
+ * Destroy all encoders of a device before calling cudaDeviceReset on it. */
 cujpegxl_status cujpegxl_encoder_create(const cujpegxl_config* config, int32_t device_ordinal,
                                         uint32_t pipeline_depth, cujpegxl_encoder** out_encoder);
 

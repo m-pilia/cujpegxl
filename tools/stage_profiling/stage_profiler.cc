@@ -178,6 +178,11 @@ int main(int argc, char** argv) {
 
     std::uint8_t* d_luma{device_alloc<std::uint8_t>(ysize)};
     std::uint8_t* d_chroma{device_alloc<std::uint8_t>(ysize / 2)};
+    AcTables* d_ac_tables{device_alloc<AcTables>(1)};
+    const AcTables ac_tables{make_ac_tables()};
+    cudaMemcpy(d_ac_tables, &ac_tables, sizeof(AcTables), cudaMemcpyHostToDevice);
+    LlfDcTerms* d_dc_terms{device_alloc<LlfDcTerms>(LLF_DC_TERM_ENTRIES)};
+    build_llf_dc_terms(d_dc_terms, nullptr);
     __half* d_coeffs{device_alloc<__half>(3 * blocks * COEFFS_PER_BLOCK)};
     std::int8_t* d_acs{device_alloc<std::int8_t>(blocks)};
     std::int8_t* d_mx{device_alloc<std::int8_t>(cmw * cmh)};
@@ -288,14 +293,15 @@ int main(int argc, char** argv) {
                             d_adaptive_field, d_field_histogram, d_qf, d_calibration, nullptr);
         });
         timed(s_qz, record, [&] {
-            quantize_residual(d_coeffs, d_acs, d_qf, d_calibration, width, height, d_mx, d_mb,
-                              d_ac16, d_dc32, d_nz_exact, d_nz_grid, d_order_stats, nullptr);
+            quantize_residual(d_dc_terms, d_coeffs, d_acs, d_qf, d_calibration, width, height, d_mx,
+                              d_mb, d_ac16, d_dc32, d_nz_exact, d_nz_grid, d_order_stats, nullptr);
         });
         QuantCalibration calibration{};
         cudaMemcpy(&calibration, d_calibration, sizeof(QuantCalibration), cudaMemcpyDeviceToHost);
 
         // Entropy sub-stages, serialized.
-        timed(s_aco, record, [&] { ac_coeff_orders(d_order_stats, d_coeff_orders, nullptr); });
+        timed(s_aco, record,
+              [&] { ac_coeff_orders(d_ac_tables, d_order_stats, d_coeff_orders, nullptr); });
         timed(s_ach, record, [&] {
             ac_build_histogram(d_ac16, d_acs, d_nz_grid, d_nz_exact, d_coeff_orders, width, height,
                                d_context_hist, d_chunk_sizes, d_chunk_records, d_token_records,
@@ -306,7 +312,8 @@ int main(int argc, char** argv) {
                             d_chunk_base, d_layout, d_raw, nullptr);
         });
         timed(s_acc_cluster, record, [&] {
-            ac_cluster_contexts(d_context_hist, d_cluster_scratch, d_clustering, nullptr);
+            ac_cluster_contexts(d_ac_tables, d_context_hist, d_cluster_scratch, d_clustering,
+                                nullptr);
         });
         timed(s_acp, record, [&] {
             ac_pack_tokens(d_token_records, d_chunk_sizes, d_chunk_records, d_chunk_base, d_layout,

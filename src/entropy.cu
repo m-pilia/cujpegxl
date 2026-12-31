@@ -4,9 +4,8 @@
 #include "entropy.h"
 
 #include <algorithm>
+#include <cassert>
 #include <iterator>
-#include <mutex>
-#include <vector>
 
 #include <cuda_runtime.h>
 
@@ -31,37 +30,9 @@ constexpr std::uint32_t LSB_IN_TOKEN = 0;
 // planes 0=X, 1=Y, 2=B.
 __constant__ int CHANNEL_ORDER[3]{1, 0, 2};
 
-// order[k] = libjxl-raster index of the k-th coefficient in the natural order,
-// per transform size.
-__device__ std::uint32_t NATURAL_ORDER_8[64];
-__device__ std::uint32_t NATURAL_ORDER_16[256];
-__device__ std::uint32_t NATURAL_ORDER_32[1024];
-
-__device__ std::int32_t AC_LOG2_TABLE[AC_LOG2_TABLE_SIZE + 1];
-
-__device__ const std::uint32_t* natural_order_dev(int side) {
-    return side == 16 ? NATURAL_ORDER_16 : (side == 32 ? NATURAL_ORDER_32 : NATURAL_ORDER_8);
-}
-
-void init_constants() {
-    const std::vector<std::uint32_t> o8{natural_coeff_order(8)};
-    const std::vector<std::uint32_t> o16{natural_coeff_order(16)};
-    const std::vector<std::uint32_t> o32{natural_coeff_order(32)};
-    cudaMemcpyToSymbol(NATURAL_ORDER_8, o8.data(), o8.size() * sizeof(std::uint32_t));
-    cudaMemcpyToSymbol(NATURAL_ORDER_16, o16.data(), o16.size() * sizeof(std::uint32_t));
-    cudaMemcpyToSymbol(NATURAL_ORDER_32, o32.data(), o32.size() * sizeof(std::uint32_t));
-    const AcLog2Table log2_table{ac_log2_table()};
-    cudaMemcpyToSymbol(AC_LOG2_TABLE, log2_table.data(), sizeof(log2_table));
-}
-
-// The copies run on the legacy default stream; the wait orders them before the
-// kernels of the non-blocking streams.
-void ensure_constants() {
-    static std::once_flag flag;
-    std::call_once(flag, [] {
-        init_constants();
-        cudaStreamSynchronize(nullptr);
-    });
+__device__ const std::uint32_t* natural_order(const AcTables& tables, int side) {
+    return side == 16 ? tables.natural_order_16
+                      : (side == 32 ? tables.natural_order_32 : tables.natural_order_8);
 }
 
 __device__ void hybrid_encode(std::uint32_t value, std::uint32_t& token, std::uint32_t& nbits,
@@ -942,7 +913,8 @@ __device__ std::uint32_t count_below(const uint4& k, std::uint32_t key) {
 // that rank is #{j < i : key_j > key_i}. The low-frequency corner, the first
 // natural indices, has key 0 and stays in front.
 __global__ void __launch_bounds__(ORDER_THREADS)
-    coeff_orders_kernel(const CoeffOrderStats* __restrict__ stats,
+    coeff_orders_kernel(const AcTables* __restrict__ tables,
+                        const CoeffOrderStats* __restrict__ stats,
                         CoeffOrders* __restrict__ orders) {
     __shared__ __align__(16) std::uint32_t keys[ORDER_MAX_SIZE];
     __shared__ uint2 partial[ORDER_SPLITS][ORDER_RANKS];
@@ -953,7 +925,7 @@ __global__ void __launch_bounds__(ORDER_THREADS)
     const auto size{static_cast<std::uint32_t>(side * side)};
     const auto covered{static_cast<std::uint32_t>((side / 8) * (side / 8))};
     const std::size_t base{coeff_order_offset(side, c)};
-    const std::uint32_t* const natural{natural_order_dev(side)};
+    const std::uint32_t* const natural{natural_order(*tables, side)};
     const std::uint32_t blocks{stats->blocks[coeff_order_side_index(side)]};
 #pragma unroll
     for (std::uint32_t k{0}; k < ORDER_MAX_SIZE / ORDER_THREADS; ++k) {
@@ -1903,11 +1875,12 @@ __device__ void refill_empty_clusters(const std::uint32_t* context_histograms,
 // The finish reads the last Lloyd assignment.
 static_assert(AC_CLUSTER_LLOYD_ITERATIONS >= 1);
 
-__global__ void cluster_contexts_kernel(const std::uint32_t* context_histograms, ClusterScratch s,
+__global__ void cluster_contexts_kernel(const AcTables* tables,
+                                        const std::uint32_t* context_histograms, ClusterScratch s,
                                         AcClustering* out) {
     __shared__ ClusterShared sh;
     for (unsigned int i{threadIdx.x}; i <= AC_LOG2_TABLE_SIZE; i += blockDim.x) {
-        sh.table[i] = AC_LOG2_TABLE[i];
+        sh.table[i] = tables->log2_table[i];
     }
     std::uint32_t barriers{0};
     if (blockIdx.x == 0) {
@@ -2004,9 +1977,23 @@ std::size_t ac_num_groups(std::size_t width, std::size_t height) {
     return xg * yg;
 }
 
-bool ac_coeff_orders(const CoeffOrderStats* stats, CoeffOrders* orders, cudaStream_t stream) {
-    ensure_constants();
-    coeff_orders_kernel<<<3 * ORDER_BLOCKS_PER_CHANNEL, ORDER_THREADS, 0, stream>>>(stats, orders);
+AcTables make_ac_tables() {
+    AcTables tables{};
+    const auto copy = [](const auto& from, auto& to) {
+        assert(std::size(from) == std::size(to));
+        std::copy(std::begin(from), std::end(from), std::begin(to));
+    };
+    copy(natural_coeff_order(8), tables.natural_order_8);
+    copy(natural_coeff_order(16), tables.natural_order_16);
+    copy(natural_coeff_order(32), tables.natural_order_32);
+    copy(ac_log2_table(), tables.log2_table);
+    return tables;
+}
+
+bool ac_coeff_orders(const AcTables* tables, const CoeffOrderStats* stats, CoeffOrders* orders,
+                     cudaStream_t stream) {
+    coeff_orders_kernel<<<3 * ORDER_BLOCKS_PER_CHANNEL, ORDER_THREADS, 0, stream>>>(tables, stats,
+                                                                                    orders);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2035,7 +2022,6 @@ bool ac_build_histogram(const std::int16_t* ac, const std::int8_t* acs, const st
                         std::uint64_t* chunk_sizes, std::uint32_t* chunk_records,
                         std::uint32_t* token_records, std::uint32_t* counters, GpuArch arch,
                         cudaStream_t stream) {
-    ensure_constants();
     const HistogramLaunch& launch{HISTOGRAM_LAUNCH[arch]};
     if (cudaMemsetAsync(context_histograms, 0,
                         AC_NUM_CONTEXTS * AC_CONTEXT_ALPHABET * sizeof(std::uint32_t),
@@ -2127,9 +2113,8 @@ std::size_t ac_cluster_scratch_bytes() {
            CLUSTER_ZEROED_BYTES + (AC_MAX_CLUSTERS + 1 + CLUSTER_THREADS) * sizeof(std::uint32_t);
 }
 
-bool ac_cluster_contexts(const std::uint32_t* context_histograms, std::uint8_t* scratch,
-                         AcClustering* clustering, cudaStream_t stream) {
-    ensure_constants();
+bool ac_cluster_contexts(const AcTables* tables, const std::uint32_t* context_histograms,
+                         std::uint8_t* scratch, AcClustering* clustering, cudaStream_t stream) {
     std::size_t wave{0};
     if (!one_wave_blocks(&cluster_contexts_kernel, CLUSTER_THREADS, 0, wave)) {
         return false;
@@ -2141,7 +2126,7 @@ bool ac_cluster_contexts(const std::uint32_t* context_histograms, std::uint8_t* 
     context_stats_kernel<<<static_cast<unsigned int>((NUM_CONTEXTS + STATS_CONTEXTS_PER_BLOCK - 1) /
                                                      STATS_CONTEXTS_PER_BLOCK),
                            STATS_THREADS, 0, stream>>>(context_histograms, s);
-    void* args[]{&context_histograms, &s, &clustering};
+    void* args[]{&tables, &context_histograms, &s, &clustering};
     return cudaLaunchCooperativeKernel(reinterpret_cast<void*>(&cluster_contexts_kernel),
                                        dim3{static_cast<unsigned int>(wave)}, dim3{CLUSTER_THREADS},
                                        args, 0, stream) == cudaSuccess &&
@@ -2171,7 +2156,6 @@ bool dc_group_stats(const std::int32_t* dc, const std::int32_t* quant_field, con
                     std::size_t height, std::uint8_t* scratch, std::uint32_t* histograms,
                     std::size_t* first_block_pos, std::size_t* first_block_counts,
                     cudaStream_t stream) {
-    ensure_constants();
     const std::size_t bw{width / 8};
     const std::size_t bh{height / 8};
     const std::size_t xdg{(bw + DC_GROUP_BLOCKS - 1) / DC_GROUP_BLOCKS};
@@ -2205,7 +2189,6 @@ bool dc_encode_groups(const std::int32_t* dc, std::size_t width, std::size_t hei
                       std::uint8_t* scratch, std::uint8_t* out, std::size_t out_capacity,
                       std::uint32_t* group_sizes, std::uint32_t* group_offsets,
                       cudaStream_t stream) {
-    ensure_constants();
     const DcChunkLayout l{dc_chunk_layout(width, height)};
     const DcSectionInputs in{.dc = dc,
                              .quant_field = quant_field,

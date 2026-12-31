@@ -606,24 +606,13 @@ std::vector<EncodeCase> decode_cases() {
     return cases;
 }
 
-class EncodesAnySize : public testing::TestWithParam<EncodeCase> {};
-
-// The blocks past the image edge pad it with the edge pixels, so the decoded
-// image stays close to the source up to its last row and column.
-TEST_P(EncodesAnySize, DecodesCloseToSource) {
-    // Coding error of the smooth source at distance 1, with margin.
+void expect_decodes_close_to(const RgbImage& source, const std::uint8_t* file, std::size_t size) {
+    // Coding error of a smooth source at distance 1, with margin.
     constexpr int MAX_ERROR{12};
-    const EncodeCase& c{GetParam()};
-    const cujpegxl_config config{c.width, c.height, 1.0f};
-    const RgbImage source{gradient_rgb(c.width, c.height)};
-    const std::vector<std::uint8_t> file{
-        encode(config, convert(source, c.format, c.colour), c.colour)};
-    ASSERT_FALSE(file.empty());
-
     DecodedImage decoded{};
-    ASSERT_TRUE(decode(file.data(), file.size(), decoded));
-    ASSERT_EQ(decoded.xs, config.width);
-    ASSERT_EQ(decoded.ys, config.height);
+    ASSERT_TRUE(decode(file, size, decoded));
+    ASSERT_EQ(decoded.xs, source.width);
+    ASSERT_EQ(decoded.ys, source.height);
     ASSERT_EQ(decoded.rgb.size(), source.rgb.size());
     int max_error{0};
     std::size_t worst{0};
@@ -635,7 +624,21 @@ TEST_P(EncodesAnySize, DecodesCloseToSource) {
         }
     }
     EXPECT_LE(max_error, MAX_ERROR)
-        << "at x=" << worst / 3 % config.width << " y=" << worst / 3 / config.width;
+        << "at x=" << worst / 3 % source.width << " y=" << worst / 3 / source.width;
+}
+
+class EncodesAnySize : public testing::TestWithParam<EncodeCase> {};
+
+// The blocks past the image edge pad it with the edge pixels, so the decoded
+// image stays close to the source up to its last row and column.
+TEST_P(EncodesAnySize, DecodesCloseToSource) {
+    const EncodeCase& c{GetParam()};
+    const cujpegxl_config config{c.width, c.height, 1.0f};
+    const RgbImage source{gradient_rgb(c.width, c.height)};
+    const std::vector<std::uint8_t> file{
+        encode(config, convert(source, c.format, c.colour), c.colour)};
+    ASSERT_FALSE(file.empty());
+    expect_decodes_close_to(source, file.data(), file.size());
 }
 
 INSTANTIATE_TEST_SUITE_P(Formats, EncodesAnySize, testing::ValuesIn(decode_cases()), case_name);
@@ -932,6 +935,55 @@ TEST(CujpegxlEncodeGpu, IgnoresPendingErrorOfCaller) {
 
     EXPECT_EQ(output.size, expected.size());
     EXPECT_EQ(file, expected);
+}
+
+// Device memory that outlives its encoder is gone after the reset. Reading it
+// fails or goes unnoticed, depending on the frame size.
+TEST(CujpegxlEncodeGpu, EncodesAfterDeviceReset) {
+    for (const auto& [width, height] : {std::pair{512u, 512u}, std::pair{1920u, 1080u}}) {
+        const cujpegxl_config config{width, height, 1.0f};
+        const HostImage image{sawtooth_nv12(width, height)};
+        const std::vector<std::uint8_t> expected{encode(config, image)};
+        ASSERT_FALSE(expected.empty());
+        ASSERT_EQ(cudaDeviceReset(), cudaSuccess);
+        EXPECT_EQ(encode(config, image), expected) << width << "x" << height;
+    }
+}
+
+TEST(CujpegxlEncodeGpu, EncodesOnTwoDevices) {
+    constexpr std::size_t DEVICES{2};
+    int device_count{0};
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < int{DEVICES}) {
+        GTEST_SKIP() << "needs two CUDA devices";
+    }
+    const cujpegxl_config config{643, 389, 1.0f};
+    const RgbImage source{gradient_rgb(config.width, config.height)};
+    const HostImage nv12{convert(source, CUJPEGXL_FORMAT_NV12)};
+    std::size_t bound{0};
+    ASSERT_EQ(cujpegxl_max_output_size(&config, &bound), CUJPEGXL_OK);
+
+    std::array<DeviceImage, DEVICES> images{};
+    std::array<cujpegxl_encoder*, DEVICES> encoders{};
+    std::array<std::vector<std::uint8_t>, DEVICES> buffers{};
+    std::array<cujpegxl_output, DEVICES> outputs{};
+    for (std::size_t d{0}; d < DEVICES; ++d) {
+        const auto ordinal{static_cast<std::int32_t>(d)};
+        ASSERT_EQ(cudaSetDevice(ordinal), cudaSuccess);
+        ASSERT_TRUE(upload(nv12, images[d]));
+        const cujpegxl_input input{input_of(CUJPEGXL_FORMAT_NV12, images[d])};
+        buffers[d].resize(bound);
+        outputs[d] = cujpegxl_output{buffers[d].data(), 0, bound};
+        ASSERT_EQ(cujpegxl_encoder_create(&config, ordinal, 1, &encoders[d]), CUJPEGXL_OK);
+        ASSERT_EQ(cujpegxl_encoder_submit(encoders[d], &input, &outputs[d]), CUJPEGXL_OK);
+    }
+    for (std::size_t d{0}; d < DEVICES; ++d) {
+        cujpegxl_output* received{nullptr};
+        EXPECT_EQ(cujpegxl_encoder_receive(encoders[d], &received), CUJPEGXL_OK);
+        cujpegxl_encoder_destroy(encoders[d]);
+        expect_decodes_close_to(source, outputs[d].data, outputs[d].size);
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
 }
 
 // A growing number of frames that another thread can wait for.

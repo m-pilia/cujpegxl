@@ -145,6 +145,7 @@ std::vector<T> download(const T* device, std::size_t count) {
     std::int32_t* d_nz_exact{nullptr};
     std::int32_t* d_nz_grid{nullptr};
     CoeffOrderStats* d_order_stats{nullptr};
+    LlfDcTerms* d_dc_terms{nullptr};
     cudaMalloc(&d_mx, CMW * CMH * sizeof(std::int8_t));
     cudaMalloc(&d_mb, CMW * CMH * sizeof(std::int8_t));
     cudaMalloc(&d_ac, 3 * CPLANE * sizeof(std::int16_t));
@@ -152,9 +153,12 @@ std::vector<T> download(const T* device, std::size_t count) {
     cudaMalloc(&d_nz_exact, 3 * NBLK * sizeof(std::int32_t));
     cudaMalloc(&d_nz_grid, 3 * NBLK * sizeof(std::int32_t));
     cudaMalloc(&d_order_stats, sizeof(CoeffOrderStats));
+    cudaMalloc(&d_dc_terms, LLF_DC_TERM_ENTRIES * sizeof(LlfDcTerms));
 
-    const bool ok{quantize_residual(d_coeffs, d_acs, d_qf, d_calibration, WIDTH, HEIGHT, d_mx, d_mb,
-                                    d_ac, d_dc, d_nz_exact, d_nz_grid, d_order_stats, nullptr)};
+    const bool ok{build_llf_dc_terms(d_dc_terms, nullptr) &&
+                  quantize_residual(d_dc_terms, d_coeffs, d_acs, d_qf, d_calibration, WIDTH, HEIGHT,
+                                    d_mx, d_mb, d_ac, d_dc, d_nz_exact, d_nz_grid, d_order_stats,
+                                    nullptr)};
     out.ytox_map = download(d_mx, CMW * CMH);
     out.ytob_map = download(d_mb, CMW * CMH);
     out.ac = download(d_ac, 3 * CPLANE);
@@ -174,6 +178,7 @@ std::vector<T> download(const T* device, std::size_t count) {
     cudaFree(d_nz_exact);
     cudaFree(d_nz_grid);
     cudaFree(d_order_stats);
+    cudaFree(d_dc_terms);
     return ok && cudaDeviceSynchronize() == cudaSuccess;
 }
 

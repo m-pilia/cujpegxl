@@ -97,6 +97,7 @@ bool ac_tokens_device(const std::vector<std::int32_t>& q, const std::vector<std:
         coeff_order_stats_reference({q.data(), q.data() + plane, q.data() + 2 * plane},
                                     acs.empty() ? nullptr : acs.data(), width / 8, height / 8)};
 
+    AcTables* d_tables{nullptr};
     std::int16_t* d_ac{nullptr};
     std::int8_t* d_acs{nullptr};
     CoeffOrderStats* d_stats{nullptr};
@@ -116,8 +117,8 @@ bool ac_tokens_device(const std::vector<std::int32_t>& q, const std::vector<std:
     std::uint64_t* d_raw{nullptr};
     std::uint32_t* d_counters{nullptr};
 
-    bool ok{upload(ac, &d_ac) && upload(acs, &d_acs) &&
-            cudaMalloc(&d_stats, sizeof(CoeffOrderStats)) == cudaSuccess &&
+    bool ok{upload(std::vector{make_ac_tables()}, &d_tables) && upload(ac, &d_ac) &&
+            upload(acs, &d_acs) && cudaMalloc(&d_stats, sizeof(CoeffOrderStats)) == cudaSuccess &&
             cudaMemcpy(d_stats, &stats, sizeof(CoeffOrderStats), cudaMemcpyHostToDevice) ==
                 cudaSuccess &&
             cudaMalloc(&d_orders, sizeof(CoeffOrders)) == cudaSuccess &&
@@ -146,7 +147,7 @@ bool ac_tokens_device(const std::vector<std::int32_t>& q, const std::vector<std:
             cudaMalloc(&d_counters, ac_counter_words(width, height) * sizeof(std::uint32_t)) ==
                 cudaSuccess};
 
-    ok = ok && ac_coeff_orders(d_stats, d_orders, nullptr);
+    ok = ok && ac_coeff_orders(d_tables, d_stats, d_orders, nullptr);
     std::int32_t device{0};
     ok = ok && cudaGetDevice(&device) == cudaSuccess;
     ok = ok && ac_build_histogram(d_ac, d_acs, d_nz_grid, d_nz_exact, d_orders, width, height,
@@ -154,7 +155,7 @@ bool ac_tokens_device(const std::vector<std::int32_t>& q, const std::vector<std:
                                   d_counters, query_device_support(device).arch, nullptr);
     ok = ok && ac_token_layout(d_chunk_sizes, width, height, d_layout_scratch, d_counters,
                                d_chunk_base, d_layout, d_raw, nullptr);
-    ok = ok && ac_cluster_contexts(d_hist, d_cluster_scratch, d_clustering, nullptr);
+    ok = ok && ac_cluster_contexts(d_tables, d_hist, d_cluster_scratch, d_clustering, nullptr);
     for (std::size_t b{0}; ok && b < batches; ++b) {
         const std::size_t begin{b * num_groups / batches};
         const std::size_t end{(b + 1) * num_groups / batches};
@@ -173,6 +174,7 @@ bool ac_tokens_device(const std::vector<std::int32_t>& q, const std::vector<std:
          download(d_entries, out.layout[num_groups], out.entries) &&
          download(d_raw, out.layout[2 * num_groups + 1], out.raw);
 
+    cudaFree(d_tables);
     cudaFree(d_ac);
     cudaFree(d_acs);
     cudaFree(d_stats);
@@ -195,15 +197,18 @@ bool ac_tokens_device(const std::vector<std::int32_t>& q, const std::vector<std:
 }
 
 bool ac_coeff_orders_device(const CoeffOrderStats& stats, CoeffOrders& out) {
+    AcTables* d_tables{nullptr};
     CoeffOrderStats* d_stats{nullptr};
     CoeffOrders* d_orders{nullptr};
-    const bool ok{cudaMalloc(&d_stats, sizeof(CoeffOrderStats)) == cudaSuccess &&
+    const bool ok{upload(std::vector{make_ac_tables()}, &d_tables) &&
+                  cudaMalloc(&d_stats, sizeof(CoeffOrderStats)) == cudaSuccess &&
                   cudaMemcpy(d_stats, &stats, sizeof(CoeffOrderStats), cudaMemcpyHostToDevice) ==
                       cudaSuccess &&
                   cudaMalloc(&d_orders, sizeof(CoeffOrders)) == cudaSuccess &&
-                  ac_coeff_orders(d_stats, d_orders, nullptr) &&
+                  ac_coeff_orders(d_tables, d_stats, d_orders, nullptr) &&
                   cudaMemcpy(&out, d_orders, sizeof(CoeffOrders), cudaMemcpyDeviceToHost) ==
                       cudaSuccess};
+    cudaFree(d_tables);
     cudaFree(d_stats);
     cudaFree(d_orders);
     return ok;
@@ -211,15 +216,18 @@ bool ac_coeff_orders_device(const CoeffOrderStats& stats, CoeffOrders& out) {
 
 bool ac_cluster_contexts_device(const std::vector<std::uint32_t>& context_histograms,
                                 AcClustering& out) {
+    AcTables* d_tables{nullptr};
     std::uint32_t* d_hist{nullptr};
     std::uint8_t* d_scratch{nullptr};
     AcClustering* d_clustering{nullptr};
-    const bool ok{upload(context_histograms, &d_hist) &&
+    const bool ok{upload(std::vector{make_ac_tables()}, &d_tables) &&
+                  upload(context_histograms, &d_hist) &&
                   cudaMalloc(&d_scratch, ac_cluster_scratch_bytes()) == cudaSuccess &&
                   cudaMalloc(&d_clustering, sizeof(AcClustering)) == cudaSuccess &&
-                  ac_cluster_contexts(d_hist, d_scratch, d_clustering, nullptr) &&
+                  ac_cluster_contexts(d_tables, d_hist, d_scratch, d_clustering, nullptr) &&
                   cudaMemcpy(&out, d_clustering, sizeof(AcClustering), cudaMemcpyDeviceToHost) ==
                       cudaSuccess};
+    cudaFree(d_tables);
     cudaFree(d_hist);
     cudaFree(d_scratch);
     cudaFree(d_clustering);

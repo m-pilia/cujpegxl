@@ -190,6 +190,12 @@ private:
     std::size_t offset_{0};
 };
 
+// Device tables that every frame of an encoder reads.
+struct FrameTables {
+    AcTables ac;
+    LlfDcTerms llf_dc_terms[LLF_DC_TERM_ENTRIES];
+};
+
 struct FrameBuffers {
     // The texture-readable copies of the semi-planar formats' planes.
     std::array<std::uint8_t*, 2> aligned_planes{};
@@ -485,6 +491,8 @@ struct FrameEncoder::State {
                cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) == cudaSuccess;
     }
 
+    // Creates the tables on the current device, once.
+    bool init_tables(cudaStream_t stream);
     bool enqueue_frame(Slot& slot, const InputImage& image, cudaStream_t input_stream,
                        cudaEvent_t input_consumed, float distance);
     void copy();
@@ -497,6 +505,8 @@ struct FrameEncoder::State {
     const int device;
     const GpuArch arch;
     const std::size_t depth;
+    DeviceArena table_memory;
+    const FrameTables* tables{nullptr};
     const std::unique_ptr<Slot[]> slots;
     cudaStream_t copy_stream{nullptr};
     WorkerPool pool;
@@ -525,6 +535,26 @@ struct FrameEncoder::State {
     std::thread copier;
     std::thread driver;
 };
+
+bool FrameEncoder::State::init_tables(cudaStream_t stream) {
+    if (tables != nullptr) {
+        return true;
+    }
+    if (!table_memory.reserve(sizeof(FrameTables))) {
+        return false;
+    }
+    auto* const created{reinterpret_cast<FrameTables*>(table_memory.data())};
+    const AcTables ac{make_ac_tables()};
+    // The wait orders the tables before the kernels of the other slots' streams.
+    if (cudaMemcpyAsync(&created->ac, &ac, sizeof(AcTables), cudaMemcpyHostToDevice, stream) !=
+            cudaSuccess ||
+        !build_llf_dc_terms(created->llf_dc_terms, stream) ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return false;
+    }
+    tables = created;
+    return true;
+}
 
 bool FrameEncoder::State::enqueue_frame(Slot& slot, const InputImage& image,
                                         cudaStream_t input_stream, cudaEvent_t input_consumed,
@@ -575,9 +605,9 @@ bool FrameEncoder::State::enqueue_frame(Slot& slot, const InputImage& image,
                          slot.stream) ||
         (input_consumed != nullptr &&
          cudaEventRecord(input_consumed, slot.stream) != cudaSuccess) ||
-        !quantize_residual(d.coeffs, d.acs, d.quant_field, d.calibration, width, height, d.ytox_map,
-                           d.ytob_map, d.ac, d.dc, d.nz_exact, d.nz_grid, d.order_stats,
-                           slot.stream)) {
+        !quantize_residual(tables->llf_dc_terms, d.coeffs, d.acs, d.quant_field, d.calibration,
+                           width, height, d.ytox_map, d.ytob_map, d.ac, d.dc, d.nz_exact, d.nz_grid,
+                           d.order_stats, slot.stream)) {
         return false;
     }
 
@@ -602,13 +632,14 @@ bool FrameEncoder::State::enqueue_frame(Slot& slot, const InputImage& image,
         return false;
     }
 
-    if (!ac_coeff_orders(d.order_stats, d.coeff_orders, slot.stream) ||
+    if (!ac_coeff_orders(&tables->ac, d.order_stats, d.coeff_orders, slot.stream) ||
         !ac_build_histogram(d.ac, d.acs, d.nz_grid, d.nz_exact, d.coeff_orders, width, height,
                             d.context_hist, d.chunk_sizes, d.chunk_records, d.token_records,
                             d.ac_counters, arch, slot.stream) ||
         !ac_token_layout(d.chunk_sizes, width, height, d.layout_scratch, d.ac_counters,
                          d.chunk_base, d.layout, d.raw, slot.stream) ||
-        !ac_cluster_contexts(d.context_hist, d.cluster_scratch, d.clustering, slot.stream) ||
+        !ac_cluster_contexts(&tables->ac, d.context_hist, d.cluster_scratch, d.clustering,
+                             slot.stream) ||
         cudaMemcpyAsync(slot.calibration.data(), d.calibration, sizeof(QuantCalibration),
                         cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
         cudaMemcpyAsync(slot.clustering.data(), d.clustering, sizeof(AcClustering),
@@ -978,7 +1009,7 @@ bool FrameEncoder::submit(const InputImage& image, cudaStream_t input_stream,
     // The slot's previous frame has completed, but after a failure its device
     // work may still be running.
     if (cudaSetDevice(s.device) != cudaSuccess || !s.init_copy_stream() || !slot.init() ||
-        !slot.wait_idle()) {
+        !s.init_tables(slot.stream) || !slot.wait_idle()) {
         return false;
     }
     slot.width = image.width;

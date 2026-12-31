@@ -33,9 +33,23 @@ constexpr std::size_t AC_COEFFS_PER_BLOCK = 63;
 // including partial edge groups. width/height must be multiples of 8.
 std::size_t ac_num_groups(std::size_t width, std::size_t height);
 
+// Constants that ac_coeff_orders and ac_cluster_contexts read from device
+// memory.
+struct AcTables {
+    // natural_coeff_order of each transform size.
+    std::uint32_t natural_order_8[64];
+    std::uint32_t natural_order_16[256];
+    std::uint32_t natural_order_32[1024];
+    std::int32_t log2_table[AC_LOG2_TABLE_SIZE + 1];
+};
+
+AcTables make_ac_tables();
+
 // Before the AC token coder: the frame's coefficient `orders` (device) from the
-// `stats` (device) of quantize_residual. Deterministic.
-bool ac_coeff_orders(const CoeffOrderStats* stats, CoeffOrders* orders, cudaStream_t stream);
+// `stats` (device) of quantize_residual. `tables` (device) holds
+// make_ac_tables(). Deterministic.
+bool ac_coeff_orders(const AcTables* tables, const CoeffOrderStats* stats, CoeffOrders* orders,
+                     cudaStream_t stream);
 
 // Phase 1 of the AC token coder: accumulate the per-context AC symbol
 // histograms over every group. `ac` is the covered-block coefficient buffer
@@ -74,10 +88,10 @@ std::size_t ac_cluster_scratch_bytes();
 // Phase 2: clusters the AC contexts from the phase-1 `context_histograms` (see
 // ac_clustering.h) into `clustering` (device). `scratch` (device) holds
 // ac_cluster_scratch_bytes() bytes. Most of the work is one cooperative launch
-// of a thread block per multiprocessor, which the device must support.
-// Deterministic.
-bool ac_cluster_contexts(const std::uint32_t* context_histograms, std::uint8_t* scratch,
-                         AcClustering* clustering, cudaStream_t stream);
+// of a thread block per multiprocessor, which the device must support. `tables`
+// (device) holds make_ac_tables(). Deterministic.
+bool ac_cluster_contexts(const AcTables* tables, const std::uint32_t* context_histograms,
+                         std::uint8_t* scratch, AcClustering* clustering, cudaStream_t stream);
 
 // Upper bounds of a frame's AC tokens and of the 64-bit words of their raw bits
 // in the ac_token_layout.

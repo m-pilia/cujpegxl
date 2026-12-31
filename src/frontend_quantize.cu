@@ -79,23 +79,11 @@ constexpr QuantTables make_quant_tables() {
 }
 
 // In global memory: the lanes of a warp read different entries, which
-// constant memory would serialize.
+// constant memory would serialize. The kernel takes the address as a parameter:
+// through a pointer, all tables are addressed from one base with immediate
+// offsets, while ptxas forms a separate 64-bit address per array of a
+// __device__ symbol.
 __device__ const QuantTables QUANT_TABLES{make_quant_tables()};
-
-// The address of QUANT_TABLES on the device active at first use (the single
-// target device), passed to the kernel as a parameter: through a pointer, all
-// tables are addressed from one base with immediate offsets, while ptxas forms
-// a separate 64-bit address per array of a __device__ symbol.
-const QuantTables* quant_tables_device() {
-    static const QuantTables* const tables{[]() -> const QuantTables* {
-        void* address{nullptr};
-        if (cudaGetSymbolAddress(&address, QUANT_TABLES) != cudaSuccess) {
-            return nullptr;
-        }
-        return static_cast<const QuantTables*>(address);
-    }()};
-    return tables;
-}
 
 // A table's values of a lane's two adjacent slots, entries `entry` and
 // `entry + 1` (`entry` even).
@@ -112,22 +100,13 @@ __device__ inline int quantize_deadzone(float steps, float threshold) {
     return fabsf(steps) < threshold ? 0 : round_to_int(steps);
 }
 
-// LlfDcTerms of every covered block of a DCT16 (entries 0-3) and a DCT32
-// (entries 4-19), row-major in (out_y, out_x).
-constexpr std::uint32_t LLF_DC_TERM_ENTRIES = 20;
-
 __host__ __device__ constexpr std::uint32_t llf_dc_term_entry(std::uint32_t m, std::uint32_t out_x,
                                                               std::uint32_t out_y) {
     return (m == 2 ? 0 : 4) + out_y * m + out_x;
 }
 
-// The FP64 weights of dc_from_llf_at combined into one FP32 weight per corner
-// coefficient, w[fx * m + fy] = m * x[fx] * y[fy] * scale[fx] * scale[fy], so
-// that a DC is m*m FP32 multiply-adds.
-struct alignas(sizeof(float4)) LlfDcTerms {
-    float w[16];
-};
-
+// On the device, so that the weights carry the device math library's FP64
+// cos/sqrt, which may round differently from the host's.
 __global__ void build_llf_dc_terms_kernel(LlfDcTerms* __restrict__ table) {
     const std::uint32_t entry{threadIdx.x};
     const std::uint32_t m{entry < 4 ? 2u : 4u};
@@ -139,27 +118,6 @@ __global__ void build_llf_dc_terms_kernel(LlfDcTerms* __restrict__ table) {
                                                              w.y[fy] * w.scale[fx] * w.scale[fy]);
         }
     }
-}
-
-// Built by a device kernel so that the weights carry the device math library's
-// FP64 cos/sqrt, which may round differently from the host's. Lazily
-// initialized on the device active at first use (the single target device). The
-// kernel runs on the legacy default stream; the wait orders it before the
-// kernels of the non-blocking streams.
-const LlfDcTerms* llf_dc_terms_device() {
-    static const LlfDcTerms* const table{[]() -> const LlfDcTerms* {
-        LlfDcTerms* t{nullptr};
-        if (cudaMalloc(&t, LLF_DC_TERM_ENTRIES * sizeof(LlfDcTerms)) != cudaSuccess) {
-            return nullptr;
-        }
-        build_llf_dc_terms_kernel<<<1, LLF_DC_TERM_ENTRIES>>>(t);
-        if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
-            cudaFree(t);
-            return nullptr;
-        }
-        return t;
-    }()};
-    return table;
 }
 
 // 8x8 block positions per side of a 64x64 color tile.
@@ -677,7 +635,12 @@ __global__ void __launch_bounds__(QUANT_THREADS, QUANT_BLOCKS_PER_SM)
 
 }  // namespace
 
-bool quantize_residual(const __half* coeffs, const std::int8_t* acs,
+bool build_llf_dc_terms(LlfDcTerms* dc_terms, cudaStream_t stream) {
+    build_llf_dc_terms_kernel<<<1, LLF_DC_TERM_ENTRIES, 0, stream>>>(dc_terms);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool quantize_residual(const LlfDcTerms* dc_terms, const __half* coeffs, const std::int8_t* acs,
                        const std::int32_t* quant_field, const QuantCalibration* calibration,
                        std::size_t width, std::size_t height, std::int8_t* ytox_map,
                        std::int8_t* ytob_map, std::int16_t* ac, std::int32_t* dc,
@@ -685,9 +648,8 @@ bool quantize_residual(const __half* coeffs, const std::int8_t* acs,
                        cudaStream_t stream) {
     const std::size_t bw{width / 8};
     const std::size_t bh{height / 8};
-    const LlfDcTerms* dc_terms{llf_dc_terms_device()};
-    const QuantTables* tables{quant_tables_device()};
-    if (dc_terms == nullptr || tables == nullptr) {
+    void* tables{nullptr};
+    if (cudaGetSymbolAddress(&tables, QUANT_TABLES) != cudaSuccess) {
         return false;
     }
     const dim3 tiles{static_cast<std::uint32_t>(ceil_div(bw, TILE_SIDE)),
@@ -696,9 +658,9 @@ bool quantize_residual(const __half* coeffs, const std::int8_t* acs,
         return false;
     }
     quantize_tile_kernel<<<tiles, QUANT_THREADS, 0, stream>>>(
-        coeffs, acs, quant_field, dc_terms, tables, static_cast<std::uint32_t>(bw),
-        static_cast<std::uint32_t>(bh), calibration, ytox_map, ytob_map, ac, dc, nz_exact, nz_grid,
-        order_stats);
+        coeffs, acs, quant_field, dc_terms, static_cast<const QuantTables*>(tables),
+        static_cast<std::uint32_t>(bw), static_cast<std::uint32_t>(bh), calibration, ytox_map,
+        ytob_map, ac, dc, nz_exact, nz_grid, order_stats);
     return cudaGetLastError() == cudaSuccess;
 }
 
