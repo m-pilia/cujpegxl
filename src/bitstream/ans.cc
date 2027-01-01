@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Martino Pilia
+// Portions copyright (c) the JPEG XL Project Authors
 // SPDX-License-Identifier: BSD-3-Clause
 
 // Port of libjxl's ANS histogram normalization and signalling (enc_ans.cc,
