@@ -225,7 +225,7 @@ bazelisk run //tools/format
 
 The implementation is a derivative work of libjxl, see the License section below for details.
 
-The source code of this project is almost entirely LLM-generated, using a mix of GLM-5.3, GLM-5.2, Qwen 3.8, GPT-5.6 Sol, and Claude Opus 4.8.
+The source code of this project is almost entirely LLM-generated, using a mix of GLM-5.3, GLM-5.2, Qwen 3.8, GPT-5.6 Sol, and Claude Opus 4.8 and 5.5.
 
 ## Disclaimer
 
